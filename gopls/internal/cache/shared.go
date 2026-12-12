@@ -137,6 +137,11 @@ func SetSharingRetentionBytes(n int64) {
 
 // touchLocked marks core as recently used.
 func touchLocked(core *sharedCore) {
+	// A core that cannot fit would evict the entire LRU, including itself.
+	// Its weak registration still allows sharing while a session holds it.
+	if sharing.retain == 0 || sharing.retainBytes == 0 || core.size > sharing.retainBytes {
+		return
+	}
 	if sharing.recent == nil {
 		sharing.recent = list.New()
 		sharing.elements = make(map[*sharedCore]*list.Element)
@@ -152,7 +157,7 @@ func touchLocked(core *sharedCore) {
 
 func trimRecentLocked() {
 	for sharing.recent != nil && sharing.recent.Len() > 0 &&
-		(sharing.recent.Len() > sharing.retain || sharing.retainedBytes > sharing.retainBytes) {
+		(sharing.retainBytes == 0 || sharing.recent.Len() > sharing.retain || sharing.retainedBytes > sharing.retainBytes) {
 		oldest := sharing.recent.Front()
 		sharing.recent.Remove(oldest)
 		core := oldest.Value.(*sharedCore)
