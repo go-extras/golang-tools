@@ -155,6 +155,10 @@ func ChangeSignature(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.P
 		}
 		return nil, fmt.Errorf("can't change signatures for packages with parse or type errors: (e.g. %s)", sample)
 	}
+	// CloneNode reads the legacy ast.Object fields that Resolve populates.
+	// Complete that one-time mutation before this request clones the tree; a
+	// concurrently running analyzer may otherwise resolve the same parsed file.
+	pgf.Resolve()
 
 	info := findParam(pgf, rng)
 	if info == nil || info.decl == nil {
