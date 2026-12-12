@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"golang.org/x/tools/gopls/goplsdengine"
+	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/internal/jsonrpc2"
 )
 
@@ -27,6 +28,9 @@ func TestEngineServesLSPAndMCP(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package engine\n\n// Answer is defined here.\nfunc Answer() int { return 42 }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "use.go"), []byte("package engine\n\nvar _ = Answer()\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
@@ -39,9 +43,12 @@ func TestEngineServesLSPAndMCP(t *testing.T) {
 	})
 	defer client.Close()
 
-	uri := "file://" + filepath.ToSlash(root)
+	uri := protocol.URIFromPath(root)
 	var initialized json.RawMessage
-	if _, err := client.Call(ctx, "initialize", map[string]any{"rootUri": uri, "capabilities": map[string]any{}}, &initialized); err != nil {
+	if _, err := client.Call(ctx, "initialize", map[string]any{
+		"rootUri": uri, "capabilities": map[string]any{},
+		"initializationOptions": map[string]any{"watchedFileDelay": "30s"},
+	}, &initialized); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Notify(ctx, "initialized", map[string]any{}); err != nil {
@@ -85,6 +92,33 @@ func TestEngineServesLSPAndMCP(t *testing.T) {
 	if result.IsError || !containsAll(text, "Answer", "a.go") {
 		t.Fatalf("go_search returned %q (error %t)", text, result.IsError)
 	}
+
+	// A watch notification is the broker's disk update barrier. Even with
+	// a long debounce interval the next request must see the new definition.
+	path := filepath.Join(root, "a.go")
+	definition := func(line uint32) {
+		t.Helper()
+		var locations []protocol.Location
+		if _, err := client.Call(ctx, "textDocument/definition", map[string]any{
+			"textDocument": map[string]any{"uri": protocol.URIFromPath(filepath.Join(root, "use.go"))},
+			"position":     protocol.Position{Line: 2, Character: 8},
+		}, &locations); err != nil {
+			t.Fatal(err)
+		}
+		if len(locations) != 1 || locations[0].URI != protocol.URIFromPath(path) || locations[0].Range.Start.Line != line {
+			t.Fatalf("definition = %v, want a.go at line %d", locations, line)
+		}
+	}
+	definition(3)
+	if err := os.WriteFile(path, []byte("package engine\n\n\n// Answer moved.\nfunc Answer() int { return 42 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Notify(ctx, "workspace/didChangeWatchedFiles", map[string]any{
+		"changes": []protocol.FileEvent{{URI: protocol.URIFromPath(path), Type: protocol.Changed}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	definition(4)
 }
 
 func containsAll(s string, parts ...string) bool {
