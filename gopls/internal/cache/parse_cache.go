@@ -181,6 +181,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 
 		if e, ok := c.m[key]; ok {
 			if e.hash == fh.Identity().Hash { // cache hit
+				sharing.parseHits.Add(1)
 				e.atime = c.clock
 				e.walltime = walltime
 				heap.Fix(&c.lru, e.lruIndex)
@@ -198,6 +199,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 			// Allocate 2*len(content)+parsePadding to allow for re-parsing once
 			// inside of parseGoSrc without exceeding the allocated space.
 			base, nextBase := c.allocateSpace(2*len(content) + parsePadding)
+			sharing.parses.Add(1)
 
 			pgf, fixes1 := parsego.Parse(ctx, fileSetWithBase(base), uri, content, mode, purgeFuncBodies)
 			file := pgf.Tok

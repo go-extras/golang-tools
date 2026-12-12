@@ -30,12 +30,28 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol"
 )
 
-// SharingStats counts the type-checking work of the process.
+// SharingStats counts the loading, parsing, type-checking and analysis
+// work of the process, and the shared results it retains.
 type SharingStats struct {
+	// Loads counts go/packages loads, and LoadedPackages the packages they
+	// returned.
+	Loads          int64
+	LoadedPackages int64
+	// Parses counts Go files parsed, and ParseHits the files found in a
+	// parse cache instead.
+	Parses    int64
+	ParseHits int64
 	// SyntaxChecks counts packages type-checked from syntax.
 	SyntaxChecks int64
 	// ImportChecks counts packages type-checked only to be imported.
 	ImportChecks int64
+	// ExportHits counts imported packages read from cached export data
+	// instead of being type-checked.
+	ExportHits int64
+	// OverlayChecks counts syntax checks of packages that include an
+	// unsaved buffer. The buffer changes the package's key, so the package
+	// is checked even when the saved package was shared.
+	OverlayChecks int64
 	// SharedBinds counts syntax packages bound from another session's result
 	// instead of being type-checked.
 	SharedBinds int64
@@ -49,13 +65,19 @@ type SharingStats struct {
 	// another worktree analyzed.
 	AnalysisHits int64
 	// Retained is the number of shared results kept alive by the
-	// retention limit, whether or not a session still uses them.
-	Retained int64
+	// retention limits, whether or not a session still uses them, and
+	// RetainedBytes the size of their Go source files.
+	Retained      int64
+	RetainedBytes int64
 }
 
 // DefaultSharingRetention is the number of recently used shared results
 // that the process keeps alive.
 const DefaultSharingRetention = 1024
+
+// DefaultSharingRetentionBytes bounds the Go source size of the recently
+// used shared results that the process keeps alive.
+const DefaultSharingRetentionBytes = 8 << 20
 
 var sharing struct {
 	enabled      atomic.Bool
@@ -65,15 +87,24 @@ var sharing struct {
 	analysisRuns atomic.Int64
 	analysisHits atomic.Int64
 
+	loads          atomic.Int64
+	loadedPackages atomic.Int64
+	parses         atomic.Int64
+	parseHits      atomic.Int64
+	exportHits     atomic.Int64
+	overlayChecks  atomic.Int64
+
 	mu    sync.Mutex
 	cores map[file.Hash]weak.Pointer[sharedCore]
 	// recent holds strong references to the most recently used results, up
 	// to retain. A package that no session holds open is otherwise collected
 	// once its session releases it, before another worktree can bind it.
 	// Results beyond the limit stay available while a session uses them.
-	recent   *list.List
-	elements map[*sharedCore]*list.Element
-	retain   int
+	recent        *list.List
+	elements      map[*sharedCore]*list.Element
+	retain        int
+	retainBytes   int64
+	retainedBytes int64
 
 	// checking holds the shared keys being type-checked now. Another batch
 	// that needs the same key waits for that check instead of repeating it.
@@ -82,6 +113,7 @@ var sharing struct {
 
 func init() {
 	sharing.retain = DefaultSharingRetention
+	sharing.retainBytes = DefaultSharingRetentionBytes
 }
 
 // SetSharingRetention sets how many recently used shared results the
@@ -90,6 +122,16 @@ func SetSharingRetention(n int) {
 	sharing.mu.Lock()
 	defer sharing.mu.Unlock()
 	sharing.retain = max(n, 0)
+	trimRecentLocked()
+}
+
+// SetSharingRetentionBytes bounds the Go source size of the recently used
+// shared results that the process keeps alive. Zero keeps only those that
+// sessions still use.
+func SetSharingRetentionBytes(n int64) {
+	sharing.mu.Lock()
+	defer sharing.mu.Unlock()
+	sharing.retainBytes = max(n, 0)
 	trimRecentLocked()
 }
 
@@ -103,15 +145,19 @@ func touchLocked(core *sharedCore) {
 		sharing.recent.MoveToBack(element)
 	} else {
 		sharing.elements[core] = sharing.recent.PushBack(core)
+		sharing.retainedBytes += core.size
 	}
 	trimRecentLocked()
 }
 
 func trimRecentLocked() {
-	for sharing.recent != nil && sharing.recent.Len() > sharing.retain {
+	for sharing.recent != nil && sharing.recent.Len() > 0 &&
+		(sharing.recent.Len() > sharing.retain || sharing.retainedBytes > sharing.retainBytes) {
 		oldest := sharing.recent.Front()
 		sharing.recent.Remove(oldest)
-		delete(sharing.elements, oldest.Value.(*sharedCore))
+		core := oldest.Value.(*sharedCore)
+		delete(sharing.elements, core)
+		sharing.retainedBytes -= core.size
 	}
 }
 
@@ -134,15 +180,23 @@ func GetSharingStats() SharingStats {
 	if sharing.recent != nil {
 		retained = int64(sharing.recent.Len())
 	}
+	retainedBytes := sharing.retainedBytes
 	sharing.mu.Unlock()
 	return SharingStats{
-		Retained:     retained,
-		SyntaxChecks: sharing.syntaxChecks.Load(),
-		ImportChecks: sharing.importChecks.Load(),
-		SharedBinds:  sharing.sharedBinds.Load(),
-		SharedCores:  alive,
-		AnalysisRuns: sharing.analysisRuns.Load(),
-		AnalysisHits: sharing.analysisHits.Load(),
+		Loads:          sharing.loads.Load(),
+		LoadedPackages: sharing.loadedPackages.Load(),
+		Parses:         sharing.parses.Load(),
+		ParseHits:      sharing.parseHits.Load(),
+		ExportHits:     sharing.exportHits.Load(),
+		OverlayChecks:  sharing.overlayChecks.Load(),
+		RetainedBytes:  retainedBytes,
+		Retained:       retained,
+		SyntaxChecks:   sharing.syntaxChecks.Load(),
+		ImportChecks:   sharing.importChecks.Load(),
+		SharedBinds:    sharing.sharedBinds.Load(),
+		SharedCores:    alive,
+		AnalysisRuns:   sharing.analysisRuns.Load(),
+		AnalysisHits:   sharing.analysisHits.Load(),
 	}
 }
 
@@ -151,10 +205,14 @@ func GetSharingStats() SharingStats {
 type sharedCore struct {
 	pkg  *syntaxPackage
 	root protocol.DocumentURI // the folder that pkg's file names belong to
+	size int64                // the size of pkg's compiled Go files
 }
 
 func registerSharedCore(key file.Hash, pkg *syntaxPackage, root protocol.DocumentURI) {
 	core := &sharedCore{pkg: pkg, root: root}
+	for _, pgf := range pkg.compiledGoFiles {
+		core.size += int64(len(pgf.Src))
+	}
 	pkg.shared = core // the checked package keeps its core alive
 	sharing.mu.Lock()
 	defer sharing.mu.Unlock()
