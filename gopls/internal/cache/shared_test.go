@@ -46,6 +46,22 @@ func TestSharingRetentionBudget(t *testing.T) {
 		t.Error("the oldest core is still retained")
 	}
 
+	// A core that cannot enter the LRU can still be bound while a session
+	// uses it. Neither registration nor lookup should evict unrelated cores.
+	largeKey := file.HashOf([]byte(nonce + " large"))
+	large := &syntaxPackage{compiledGoFiles: []*parsego.File{{Src: make([]byte, 101)}}}
+	registerSharedCore(largeKey, large, "file:///work/a")
+	if stats := GetSharingStats(); stats.Retained != 2 || stats.RetainedBytes != 80 {
+		t.Fatalf("registering an oversized core left %d retained cores and %d bytes; want 2 and 80", stats.Retained, stats.RetainedBytes)
+	}
+	core, release, err := claimSharedCheck(t.Context(), largeKey)
+	if err != nil || release != nil || core != large.shared {
+		t.Fatalf("claiming an oversized live core returned %v, %t, %v; want the live core", core, release != nil, err)
+	}
+	if stats := GetSharingStats(); stats.Retained != 2 || stats.RetainedBytes != 80 {
+		t.Fatalf("binding an oversized core left %d retained cores and %d bytes; want 2 and 80", stats.Retained, stats.RetainedBytes)
+	}
+
 	SetSharingRetention(1)
 	if stats := GetSharingStats(); stats.Retained != 1 || stats.RetainedBytes != 40 {
 		t.Fatalf("with a count limit of 1: retained %d, %d bytes; want 1, 40", stats.Retained, stats.RetainedBytes)
@@ -53,6 +69,16 @@ func TestSharingRetentionBudget(t *testing.T) {
 	SetSharingRetentionBytes(39)
 	if stats := GetSharingStats(); stats.Retained != 0 || stats.RetainedBytes != 0 {
 		t.Fatalf("with a budget below one core: retained %d, %d bytes; want 0, 0", stats.Retained, stats.RetainedBytes)
+	}
+
+	empty := &syntaxPackage{}
+	registerSharedCore(file.HashOf([]byte(nonce+" empty")), empty, "file:///work/a")
+	if stats := GetSharingStats(); stats.Retained != 1 || stats.RetainedBytes != 0 {
+		t.Fatalf("retaining a zero-byte core left %d retained cores and %d bytes; want 1 and 0", stats.Retained, stats.RetainedBytes)
+	}
+	SetSharingRetentionBytes(0)
+	if stats := GetSharingStats(); stats.Retained != 0 || stats.RetainedBytes != 0 {
+		t.Fatalf("disabling retention left %d retained cores and %d bytes; want 0 and 0", stats.Retained, stats.RetainedBytes)
 	}
 }
 
