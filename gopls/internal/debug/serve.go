@@ -443,6 +443,12 @@ func init() {
 	event.SetExporter(makeGlobalExporter(os.Stderr))
 }
 
+// SetLogWriter replaces the process-wide event exporter with one that
+// writes the log to w. Events still reach the clients they belong to.
+func SetLogWriter(w io.Writer) {
+	event.SetExporter(makeGlobalExporter(w))
+}
+
 func GetInstance(ctx context.Context) *Instance {
 	if ctx == nil {
 		return nil
