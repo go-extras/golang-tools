@@ -57,6 +57,9 @@ func New(session *cache.Session, client protocol.ClientCloser, options *settings
 		viewsToDiagnose:     make(map[*cache.View]uint64),
 	}
 	s.watchedFiles = newWatchedFileDebouncer(s.flushWatchedFiles)
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		s.diskProgressCtx, s.stopDiskProgress = context.WithCancel(context.Background())
+	}
 	return s
 }
 
@@ -119,6 +122,12 @@ type server struct {
 	fileWatcher   filewatcher.Watcher
 
 	watchedFiles *watchedFileDebouncer
+	// An editor owns at most one outstanding watched-file progress report.
+	// The report is optional, independent of the snapshot update, and canceled
+	// at session shutdown even if the client never acknowledges its token.
+	diskProgressCtx     context.Context
+	stopDiskProgress    context.CancelFunc
+	diskProgressPending atomic.Bool
 
 	diagnosticsMu sync.Mutex // guards map and its values
 	diagnostics   map[protocol.DocumentURI]*fileDiagnostics

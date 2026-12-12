@@ -486,7 +486,11 @@ func (s *Snapshot) GoCommandInvocation(allowNetwork AllowNetwork, dir, verb stri
 	}
 
 	// Write overlay files for unsaved editor buffers.
-	overlay, cleanup, err := gocommand.WriteOverlays(s.buildOverlays())
+	contents, err := s.buildOverlays(inv.Env...)
+	if err != nil {
+		return nil, nil, err
+	}
+	overlay, cleanup, err := gocommand.WriteOverlays(contents)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -497,7 +501,7 @@ func (s *Snapshot) GoCommandInvocation(allowNetwork AllowNetwork, dir, verb stri
 // buildOverlays returns a new mapping from logical file name to
 // effective content, for each unsaved editor buffer, in the same form
 // as [packages.Cfg]'s Overlay field.
-func (s *Snapshot) buildOverlays() map[string][]byte {
+func (s *Snapshot) buildOverlays(environment ...string) (map[string][]byte, error) {
 	overlays := make(map[string][]byte)
 	for _, overlay := range s.Overlays() {
 		if overlay.saved {
@@ -508,7 +512,39 @@ func (s *Snapshot) buildOverlays() map[string][]byte {
 		// sure this doesn't matter.
 		overlays[overlay.URI().Path()] = overlay.content
 	}
-	return overlays
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		work := ""
+		if s.view.typ == GoWorkView {
+			work = s.view.gowork.Path()
+		}
+		// The last invocation override wins, including GOWORK=off. A view
+		// can remember an ancestor go.work even when workspace mode is off.
+		for _, item := range environment {
+			if value, ok := strings.CutPrefix(item, "GOWORK="); ok {
+				switch value {
+				case "off":
+					work = ""
+				case "":
+					work = s.view.gowork.Path()
+				default:
+					work = value
+				}
+			}
+		}
+		if work != "" {
+			if !filepath.IsAbs(work) {
+				return nil, fmt.Errorf("private workspace path must be absolute")
+			}
+			// An exact-content overlay makes Go refuse workspace checksum writes.
+			path := work + ".sum"
+			contents, err := privateWorkspaceChecksum(path)
+			if err != nil {
+				return nil, err
+			}
+			overlays[path] = contents
+		}
+	}
+	return overlays, nil
 }
 
 // Overlays returns the set of overlays at this snapshot.

@@ -6,15 +6,20 @@ package mcp
 
 import (
 	"context"
+	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/tools/gopls/internal/cache"
@@ -57,6 +62,18 @@ func Serve(ctx context.Context, address string, sessions Sessions, isDaemon bool
 		return fmt.Errorf("address %s implicitly binds all network interfaces; please use an explicit host such as 0.0.0.0 (all interfaces) or localhost (safer)", address)
 	}
 
+	var token string
+	if tokenFile := os.Getenv("GOPLSD_MCP_TOKEN_FILE"); tokenFile != "" {
+		var err error
+		token, err = privateToken(tokenFile)
+		if err != nil {
+			return err
+		}
+		host, _, err := net.SplitHostPort(address)
+		if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+			return fmt.Errorf("private MCP requires an explicit loopback listener")
+		}
+	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return err
@@ -73,11 +90,46 @@ func Serve(ctx context.Context, address string, sessions Sessions, isDaemon bool
 		defer log.Printf("Gopls MCP %s: exiting", kind)
 	}
 
+	handler := HTTPHandler(sessions, isDaemon, rootsHandler)
+	if token != "" {
+		listener = &privateListener{Listener: listener, pending: make(chan struct{}, 256)}
+		native := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+				// A rejected body must not retain a pre-authentication slot.
+				r.Close = true
+				w.Header().Set("Connection", "close")
+				if conn, ok := r.Context().Value(privateConnectionKey{}).(*privateConnection); ok {
+					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				}
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if conn, ok := r.Context().Value(privateConnectionKey{}).(*privateConnection); ok {
+				conn.authenticated()
+			}
+			native.ServeHTTP(w, r)
+		})
+		record, _ := json.Marshal(struct {
+			Address        string `json:"address"`
+			Authentication string `json:"authentication"`
+		}{listener.Addr().String(), "bearer-file-v1"})
+		log.Printf("GOPLSD_PRIVATE_MCP_V1 %s", record)
+	}
 	svr := http.Server{
-		Handler: HTTPHandler(sessions, isDaemon, rootsHandler),
+		Handler: handler,
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
+	}
+
+	if token != "" {
+		svr.ReadHeaderTimeout = 5 * time.Second
+		svr.MaxHeaderBytes = 16 << 10
+		svr.IdleTimeout = 30 * time.Second
+		svr.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, privateConnectionKey{}, conn)
+		}
 	}
 
 	// Run the server until cancellation.
@@ -86,6 +138,69 @@ func Serve(ctx context.Context, address string, sessions Sessions, isDaemon bool
 		svr.Close() // ignore error
 	}()
 	return svr.Serve(listener)
+}
+
+// Only unauthenticated accepted sockets consume this budget. Authentication
+// releases it without a response deadline, so long-lived SSE remains valid.
+type privateListener struct {
+	net.Listener
+	pending chan struct{}
+}
+
+type privateConnectionKey struct{}
+type privateConnection struct {
+	net.Conn
+	pending chan struct{}
+	once    sync.Once
+}
+
+func (l *privateListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.pending <- struct{}{}:
+			return &privateConnection{Conn: conn, pending: l.pending}, nil
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func (c *privateConnection) authenticated() { c.once.Do(func() { <-c.pending }) }
+func (c *privateConnection) Close() error {
+	c.authenticated()
+	return c.Conn.Close()
+}
+
+// privateToken is the narrow goplsd transport patch. The supervisor owns the
+// containing private directory; reject symbolic links, replacements, broad file
+// permissions, and malformed material before publishing an authenticated listener.
+func privateToken(path string) (string, error) {
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() || (runtime.GOOS != "windows" && before.Mode().Perm() != 0600) || before.Size() != 64 {
+		return "", fmt.Errorf("invalid private MCP credential file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open private MCP credential file")
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(before, opened) {
+		return "", fmt.Errorf("private MCP credential changed")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 65))
+	if err != nil || len(data) != 64 {
+		return "", fmt.Errorf("read private MCP credential file")
+	}
+	decoded, err := hex.DecodeString(string(data))
+	if err != nil || len(decoded) != 32 {
+		return "", fmt.Errorf("invalid private MCP credential")
+	}
+	return string(data), nil
 }
 
 // StartStdIO starts an MCP server over stdio.

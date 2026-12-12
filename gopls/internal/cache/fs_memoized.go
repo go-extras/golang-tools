@@ -19,7 +19,8 @@ import (
 
 // A memoizedFS is a file source that memoizes reads, to reduce IO.
 type memoizedFS struct {
-	mu sync.Mutex
+	mu    sync.Mutex
+	epoch uint64 // invalidates reads that began before a private-session reset
 
 	// filesByID maps existing file inodes to the result of a read.
 	// (The read may have failed, e.g. due to EACCES or a delete between stat+read.)
@@ -29,6 +30,16 @@ type memoizedFS struct {
 
 func newMemoizedFS() *memoizedFS {
 	return &memoizedFS{filesByID: make(map[robustio.FileID][]*diskFile)}
+}
+
+// invalidate is the goplsd private-session freshness boundary. Existing immutable
+// file handles remain valid for their original snapshots; new reads must inspect
+// disk even when a write preserved both inode and modification timestamp.
+func (fs *memoizedFS) invalidate() {
+	fs.mu.Lock()
+	clear(fs.filesByID)
+	fs.epoch++
+	fs.mu.Unlock()
 }
 
 // A diskFile is a file in the filesystem, or a failure to read one.
@@ -80,6 +91,7 @@ func (fs *memoizedFS) ReadFile(ctx context.Context, uri protocol.DocumentURI) (f
 	recentlyModified := time.Since(mtime) < 2*time.Second
 
 	fs.mu.Lock()
+	readEpoch := fs.epoch
 	fhs, ok := fs.filesByID[id]
 	if ok && fhs[0].modTime.Equal(mtime) {
 		var fh *diskFile
@@ -110,10 +122,12 @@ func (fs *memoizedFS) ReadFile(ctx context.Context, uri protocol.DocumentURI) (f
 	}
 
 	fs.mu.Lock()
-	if !recentlyModified {
-		fs.filesByID[id] = []*diskFile{fh}
-	} else {
-		delete(fs.filesByID, id)
+	if fs.epoch == readEpoch {
+		if !recentlyModified {
+			fs.filesByID[id] = []*diskFile{fh}
+		} else {
+			delete(fs.filesByID, id)
+		}
 	}
 	fs.mu.Unlock()
 	return fh, nil

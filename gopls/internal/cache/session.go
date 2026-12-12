@@ -37,6 +37,9 @@ import (
 
 // NewSession creates a new gopls session with the given cache.
 func NewSession(ctx context.Context, c *Cache) *Session {
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		c.memoizedFS.invalidate()
+	}
 	index := atomic.AddInt64(&sessionIndex, 1)
 	s := &Session{
 		id:          strconv.FormatInt(index, 10),
@@ -795,6 +798,16 @@ func (s *Session) ResetView(ctx context.Context, uri protocol.DocumentURI) (*Vie
 // broken state, which we should surface to the user, probably as a request to
 // restart gopls.
 func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modification) (map[*View][]protocol.DocumentURI, error) {
+	// Managed editors survive disk refresh. Invalidate shared disk memoization
+	// before reading new on-disk content, without replacing any session overlay.
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		for _, modification := range modifications {
+			if modification.OnDisk {
+				s.cache.memoizedFS.invalidate()
+				break
+			}
+		}
+	}
 	s.viewMu.Lock()
 	defer s.viewMu.Unlock()
 
