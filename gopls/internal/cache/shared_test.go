@@ -28,7 +28,7 @@ func TestSharingRetentionBudget(t *testing.T) {
 
 	SetSharingRetention(10)
 	SetSharingRetentionBytes(100)
-	nonce := rand.Text() // keys of earlier runs may still be registered
+	nonce := rand.Text()      // keys of earlier runs may still be registered
 	var pkgs []*syntaxPackage // keep the cores alive while the test inspects them
 	for i := range 3 {
 		pkg := &syntaxPackage{compiledGoFiles: []*parsego.File{{Src: make([]byte, 30)}, {Src: make([]byte, 10)}}}
