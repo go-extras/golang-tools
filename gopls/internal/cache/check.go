@@ -365,6 +365,18 @@ func (b *typeCheckBatch) handleSyntaxPackage(ctx context.Context, i int, id Pack
 // getPackage type checks one [Package] in the batch.
 func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Package, error) {
 	return b.syntaxPackages.get(ctx, ph.mp.ID, func(ctx context.Context) (*Package, error) {
+		share := ph.shareable && sharing.enabled.Load()
+		if share {
+			if core := lookupSharedCore(ph.sharedKey); core != nil {
+				p, err := b.bindSharedPackage(ctx, core, ph)
+				if err == nil {
+					go storePackageResults(ctx, ph, p, &b.encoder)
+					return p, nil
+				}
+				event.Error(ctx, "binding a shared package", err, label.Package.Of(string(ph.mp.ID)))
+			}
+		}
+
 		// Wait for predecessors.
 		// Record imports of this package to avoid redundant work in typesConfig.
 		imports := make(map[PackagePath]*types.Package)
@@ -416,6 +428,9 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 		p, err := b.checkPackage(ctx, fset, ph, imports)
 		if err != nil {
 			return nil, err // e.g. I/O error, cancelled
+		}
+		if share {
+			registerSharedCore(ph.sharedKey, p.pkg, ph.shareRoot)
 		}
 
 		// Update caches.
@@ -594,6 +609,7 @@ func (b *typeCheckBatch) importPackage(ctx context.Context, mp *metadata.Package
 func (b *typeCheckBatch) checkPackageForImport(ctx context.Context, ph *packageHandle) (*types.Package, error) {
 	ctx, done := event.Start(ctx, "cache.typeCheckBatch.checkPackageForImport", label.Package.Of(string(ph.mp.ID)))
 	defer done()
+	sharing.importChecks.Add(1)
 
 	onError := func(e error) {
 		// Ignore errors for exporting.
@@ -904,6 +920,13 @@ type packageHandle struct {
 	isOpen bool
 	// localKey is a hash of localInputs.
 	localKey file.Hash
+	// shareRoot is the view folder that shared keys are relative to, and
+	// sharedLocalKey hashes localInputs with paths relative to it. shareable
+	// reports whether the package can be relocated at all; if not,
+	// sharedLocalKey equals localKey.
+	shareRoot      protocol.DocumentURI
+	sharedLocalKey file.Hash
+	shareable      bool
 	// refs is the result of syntactic dependency analysis produced by the
 	// typerefs package. Derived from localInputs.
 	refs map[string][]typerefs.Symbol
@@ -923,6 +946,9 @@ type packageHandle struct {
 	// It includes the all bits of the transitive closure of
 	// dependencies's sources.
 	key file.Hash
+	// sharedKey identifies the package and all its dependencies
+	// independently of the worktree; see shared.go.
+	sharedKey file.Hash
 
 	// pkgData caches data derived from type checking the package.
 	// This data is set during [Snapshot.forEachPackage], and may be partially
@@ -1265,6 +1291,8 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 			ph.pkgData = nil
 		}
 		ph.localKey = localPackageKey(inputs)
+		ph.shareRoot = b.s.view.folder.Dir
+		ph.sharedLocalKey, ph.shareable = sharedLocalPackageKey(inputs, ph.shareRoot)
 		ph.refs = refs
 		ph.state = validLocalData
 		localKeyChanged = ph.localKey != prevLocalKey
@@ -1359,6 +1387,10 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 	}
 
 	assert(ph.state == validKey, "unexpected handle state")
+
+	// Recompute the shared key whenever the handle was re-evaluated: a
+	// dependency's shared key can change without changing its package key.
+	ph.sharedKey = sharedPackageKey(ph.sharedLocalKey, n.succs)
 
 	// Validate ph.pkgData, upgrading state if the package or its imports are
 	// still valid.
@@ -1594,6 +1626,7 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 	inputs := ph.localInputs
 	ctx, done := event.Start(ctx, "cache.typeCheckBatch.checkPackage", label.Package.Of(string(inputs.id)))
 	defer done()
+	sharing.syntaxChecks.Add(1)
 
 	pkg := &syntaxPackage{
 		id:         inputs.id,
@@ -1699,6 +1732,14 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 		}
 	}
 
+	pkg.diagnostics = packageDiagnostics(ctx, pkg, inputs)
+	return &Package{ph.mp, ph.loadDiagnostics, pkg}, nil
+}
+
+// packageDiagnostics derives the diagnostics of a checked package from its
+// parse and type errors.
+func packageDiagnostics(ctx context.Context, pkg *syntaxPackage, inputs *typeCheckInputs) []*Diagnostic {
+	var diagnostics []*Diagnostic
 	// Our heuristic for whether to show type checking errors is:
 	//  + If there is a parse error _in the current file_, suppress type
 	//    errors in that file.
@@ -1718,7 +1759,7 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 		}
 		for _, diag := range diags {
 			unparsable.Insert(diag.URI)
-			pkg.diagnostics = append(pkg.diagnostics, diag)
+			diagnostics = append(diagnostics, diag)
 		}
 	}
 
@@ -1728,11 +1769,10 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 		// checking errors will be confusing or redundant. But otherwise, type
 		// checking usually provides a good enough signal to include.
 		if !unparsable.Contains(diag.URI) {
-			pkg.diagnostics = append(pkg.diagnostics, diag)
+			diagnostics = append(diagnostics, diag)
 		}
 	}
-
-	return &Package{ph.mp, ph.loadDiagnostics, pkg}, nil
+	return diagnostics
 }
 
 // e.g. "go1" or "go1.2" or "go1.2.3"
