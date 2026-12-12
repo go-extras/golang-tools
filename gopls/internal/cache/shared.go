@@ -69,6 +69,10 @@ var sharing struct {
 	recent   *list.List
 	elements map[*sharedCore]*list.Element
 	retain   int
+
+	// checking holds the shared keys being type-checked now. Another batch
+	// that needs the same key waits for that check instead of repeating it.
+	checking map[file.Hash]chan struct{}
 }
 
 func init() {
@@ -143,19 +147,6 @@ type sharedCore struct {
 	root protocol.DocumentURI // the folder that pkg's file names belong to
 }
 
-func lookupSharedCore(key file.Hash) *sharedCore {
-	sharing.mu.Lock()
-	defer sharing.mu.Unlock()
-	if core, ok := sharing.cores[key]; ok {
-		if value := core.Value(); value != nil {
-			touchLocked(value)
-			return value
-		}
-		delete(sharing.cores, key)
-	}
-	return nil
-}
-
 func registerSharedCore(key file.Hash, pkg *syntaxPackage, root protocol.DocumentURI) {
 	core := &sharedCore{pkg: pkg, root: root}
 	pkg.shared = core // the checked package keeps its core alive
@@ -167,6 +158,46 @@ func registerSharedCore(key file.Hash, pkg *syntaxPackage, root protocol.Documen
 	if existing, ok := sharing.cores[key]; !ok || existing.Value() == nil {
 		sharing.cores[key] = weak.Make(core)
 		touchLocked(core)
+	}
+}
+
+// claimSharedCheck reports whether the caller should type-check the package
+// with key. If another batch is already checking it, claimSharedCheck waits
+// for that check and returns the registered result, or nil if that check
+// failed or was cancelled, in which case the caller checks it itself. When
+// it returns a release function, the caller must call it after
+// registering its result or failing.
+func claimSharedCheck(ctx context.Context, key file.Hash) (*sharedCore, func(), error) {
+	for {
+		sharing.mu.Lock()
+		if core, ok := sharing.cores[key]; ok {
+			if value := core.Value(); value != nil {
+				touchLocked(value)
+				sharing.mu.Unlock()
+				return value, nil, nil
+			}
+		}
+		done, busy := sharing.checking[key]
+		if !busy {
+			if sharing.checking == nil {
+				sharing.checking = make(map[file.Hash]chan struct{})
+			}
+			done = make(chan struct{})
+			sharing.checking[key] = done
+			sharing.mu.Unlock()
+			return nil, func() {
+				sharing.mu.Lock()
+				delete(sharing.checking, key)
+				sharing.mu.Unlock()
+				close(done)
+			}, nil
+		}
+		sharing.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
 	}
 }
 

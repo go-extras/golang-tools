@@ -367,13 +367,23 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 	return b.syntaxPackages.get(ctx, ph.mp.ID, func(ctx context.Context) (*Package, error) {
 		share := ph.shareable && sharing.enabled.Load()
 		if share {
-			if core := lookupSharedCore(ph.sharedKey); core != nil {
+			core, release, err := claimSharedCheck(ctx, ph.sharedKey)
+			if err != nil {
+				return nil, err
+			}
+			if release != nil {
+				defer release()
+			}
+			if core != nil {
 				p, err := b.bindSharedPackage(ctx, core, ph)
 				if err == nil {
 					go storePackageResults(ctx, ph, p, &b.encoder)
 					return p, nil
 				}
 				event.Error(ctx, "binding a shared package", err, label.Package.Of(string(ph.mp.ID)))
+				// Check the package without sharing it; the shared result
+				// stays registered for others.
+				share = false
 			}
 		}
 
