@@ -234,11 +234,26 @@ func (s *server) didModifyFiles(ctx context.Context, cause ModificationSource, m
 	defer wg.Done()
 
 	if s.Options().VerboseWorkDoneProgress {
-		work := s.progress.Start(ctx, DiagnosticWorkTitle(cause), "Calculating file diagnostics...", nil, nil)
-		go func() {
-			wg.Wait()
-			work.End(ctx, "Done.")
-		}()
+		title := DiagnosticWorkTitle(cause)
+		const message = "Calculating file diagnostics..."
+		if cause == FromDidChangeWatchedFiles && s.diskProgressCtx != nil {
+			// A delayed editor callback must not hold saved-file invalidation
+			// or the following LSP ordering fence in the request queue.
+			if s.diskProgressPending.CompareAndSwap(false, true) {
+				go func() {
+					defer s.diskProgressPending.Store(false)
+					work := s.progress.StartWithContext(s.diskProgressCtx, title, message, nil, nil)
+					wg.Wait()
+					work.EndWithContext(s.diskProgressCtx, "Done.")
+				}()
+			}
+		} else {
+			work := s.progress.Start(ctx, title, message, nil, nil)
+			go func() {
+				wg.Wait()
+				work.End(ctx, "Done.")
+			}()
+		}
 	}
 
 	s.stateMu.Lock()

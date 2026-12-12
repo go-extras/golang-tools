@@ -128,7 +128,10 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	cfg := s.config(ctx, allowNetwork)
+	cfg, err := s.config(ctx, allowNetwork)
+	if err != nil {
+		return err
+	}
 	pkgs, err := packages.Load(cfg, query...)
 
 	// If the context was canceled, return early. Otherwise, we might be
@@ -349,11 +352,16 @@ func (m *moduleErrorMap) Error() string {
 // multiple modules in one config, so buildOverlay needs to filter overlays by
 // module.
 // TODO(rfindley): ^^ is this still true?
-func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packages.Config {
+func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) (*packages.Config, error) {
+	environment := s.view.Env()
+	overlays, err := s.buildOverlays(environment...)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &packages.Config{
 		Context:    ctx,
 		Dir:        s.view.root.Path(),
-		Env:        s.view.Env(),
+		Env:        environment,
 		BuildFlags: slices.Clone(s.view.folder.Options.BuildFlags),
 		Mode: packages.NeedName |
 			packages.NeedFiles |
@@ -366,7 +374,7 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
 			packages.LoadMode(packagesinternal.DepsErrors) |
 			packages.NeedForTest,
 		Fset:    nil, // we do our own parsing
-		Overlay: s.buildOverlays(),
+		Overlay: overlays,
 		Logf: func(format string, args ...any) {
 			if s.view.folder.Options.VerboseOutput {
 				event.Log(ctx, fmt.Sprintf(format, args...))
@@ -381,7 +389,7 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
 	if typesinternal.SetUsesCgo(&types.Config{}) {
 		cfg.Mode |= packages.LoadMode(packagesinternal.TypecheckCgo)
 	}
-	return cfg
+	return cfg, nil
 }
 
 // buildMetadata populates the updates map with metadata updates to

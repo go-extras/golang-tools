@@ -82,7 +82,11 @@ func (t *Tracker) SupportsWorkDoneProgress() bool {
 //	  // Do the work...
 //	}
 func (t *Tracker) Start(ctx context.Context, title, message string, token protocol.ProgressToken, cancel func()) *WorkDone {
-	ctx = context.WithoutCancel(ctx) // progress messages should not be cancelled
+	return t.StartWithContext(context.WithoutCancel(ctx), title, message, token, cancel)
+}
+
+// StartWithContext ties progress registration to an explicit lifetime.
+func (t *Tracker) StartWithContext(ctx context.Context, title, message string, token protocol.ProgressToken, cancel func()) *WorkDone {
 	wd := &WorkDone{
 		client: t.client,
 		token:  token,
@@ -223,12 +227,18 @@ func (wd *WorkDone) Report(ctx context.Context, message string, fraction float64
 
 // End reports a workdone completion back to the client.
 func (wd *WorkDone) End(ctx context.Context, message string) {
-	ctx = context.WithoutCancel(ctx) // progress messages should not be cancelled
+	wd.EndWithContext(context.WithoutCancel(ctx), message)
+}
+
+// EndWithContext releases progress state even after its lifetime ends.
+func (wd *WorkDone) EndWithContext(ctx context.Context, message string) {
 	if wd == nil {
 		return
 	}
 	var err error
 	switch {
+	case ctx.Err() != nil:
+		// The client no longer owns this progress token.
 	case wd.err != nil:
 		// There is a prior error.
 	case wd.token == nil:
