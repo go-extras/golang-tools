@@ -14,6 +14,7 @@ import (
 	"math/bits"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -27,8 +28,9 @@ import (
 // base token.Pos value of each cached file so that they may be later described
 // by a single dedicated FileSet.
 //
-// This is achieved by tracking a monotonic offset in the token.Pos space, that
-// is incremented before parsing allow room for the resulting parsed file.
+// This is achieved by tracking a process-wide monotonic offset in token.Pos
+// space. Shared package data can carry parsed files across sessions, so spaces
+// reserved by different parse caches must also be disjoint.
 
 // reservedForParsing defines the room in the token.Pos space reserved for
 // cached parsed files.
@@ -98,11 +100,10 @@ type parseCache struct {
 	expireAfter time.Duration // interval at which to collect expired cache entries
 	done        chan struct{} // closed when GC is stopped
 
-	mu       sync.Mutex
-	m        map[parseKey]*parseCacheEntry
-	lru      queue  // min-atime priority queue of *parseCacheEntry
-	clock    uint64 // clock time, incremented when the cache is updated
-	nextBase int    // base offset for the next parsed file
+	mu    sync.Mutex
+	m     map[parseKey]*parseCacheEntry
+	lru   queue  // min-atime priority queue of *parseCacheEntry
+	clock uint64 // clock time, incremented when the cache is updated
 }
 
 // newParseCache creates a new parse cache and starts a goroutine to garbage
@@ -198,7 +199,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 		promise := memoize.NewPromise("parseCache.parse", func(ctx context.Context, _ any) any {
 			// Allocate 2*len(content)+parsePadding to allow for re-parsing once
 			// inside of parseGoSrc without exceeding the allocated space.
-			base, nextBase := c.allocateSpace(2*len(content) + parsePadding)
+			base, nextBase := allocateParseSpace(2*len(content) + parsePadding)
 			sharing.parses.Add(1)
 
 			pgf, fixes1 := parsego.Parse(ctx, fileSetWithBase(base), uri, content, mode, purgeFuncBodies)
@@ -212,7 +213,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 				// bytes of Pos space, we need to accommodate all the missteps to get
 				// there, as parseGoSrc will repeat them.
 				actual := file.Base() + file.Size() - base // actual size consumed, after re-parsing
-				base2, nextBase2 := c.allocateSpace(actual)
+				base2, nextBase2 := allocateParseSpace(actual)
 				pgf2, fixes2 := parsego.Parse(ctx, fileSetWithBase(base2), uri, content, mode, purgeFuncBodies)
 
 				// In golang/go#59097 we observed that this panic condition was hit.
@@ -286,22 +287,15 @@ func (c *parseCache) gcOnce() {
 	}
 }
 
-// allocateSpace reserves the next n bytes of token.Pos space in the
-// cache.
-//
-// It returns the resulting file base, next base, and an offset FileSet to use
-// for parsing.
-func (c *parseCache) allocateSpace(size int) (int, int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// parsePositionBytes counts the token.Pos space reserved by all parse caches.
+var parsePositionBytes atomic.Int64
 
-	if c.nextBase == 0 {
-		// FileSet base values must be at least 1.
-		c.nextBase = 1
-	}
-	base := c.nextBase
-	c.nextBase += size + 1
-	return base, c.nextBase
+// allocateParseSpace reserves a range for one parse. A file set can carry
+// positions from another session through a shared import graph, so allocating
+// independently in each parse cache would allow those files to overlap.
+func allocateParseSpace(size int) (base, nextBase int) {
+	nextBase = 1 + int(parsePositionBytes.Add(int64(size)+1))
+	return nextBase - size - 1, nextBase
 }
 
 // parseFiles returns a parsego.File for each file handle in fhs, in the
