@@ -42,8 +42,12 @@ type SharingStats struct {
 	// SharedCores is the number of registered shared results still alive.
 	SharedCores int64
 	// AnalysisRuns counts packages whose analyzers ran because no cached
-	// result matched. Analysis results are not shared between worktrees.
+	// result matched.
 	AnalysisRuns int64
+	// AnalysisHits counts analysis results read from the cache. With
+	// sharing, a worktree reads the results of an identical package that
+	// another worktree analyzed.
+	AnalysisHits int64
 	// Retained is the number of shared results kept alive by the
 	// retention limit, whether or not a session still uses them.
 	Retained int64
@@ -59,6 +63,7 @@ var sharing struct {
 	importChecks atomic.Int64
 	sharedBinds  atomic.Int64
 	analysisRuns atomic.Int64
+	analysisHits atomic.Int64
 
 	mu    sync.Mutex
 	cores map[file.Hash]weak.Pointer[sharedCore]
@@ -137,6 +142,7 @@ func GetSharingStats() SharingStats {
 		SharedBinds:  sharing.sharedBinds.Load(),
 		SharedCores:  alive,
 		AnalysisRuns: sharing.analysisRuns.Load(),
+		AnalysisHits: sharing.analysisHits.Load(),
 	}
 }
 

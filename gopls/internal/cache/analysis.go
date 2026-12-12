@@ -543,11 +543,16 @@ func (an *analysisNode) runCached(ctx context.Context, key file.Hash) (*analyzeS
 	// We now consult a global cache of promised results. If nothing material has
 	// changed, we'll make a hit in the shared cache.
 
+	if root, ok := an.sharedAnalysisFolder(); ok {
+		return an.runShared(ctx, key, root)
+	}
+
 	// Access the cache. The returned summary is shared (via memCache or
 	// inFlightAnalyses) and must be treated as immutable; the caller
 	// copies its fields onto the analysisNode rather than retaining it.
 	const cacheKind = "analysis"
 	if summary, ok := filecache.GetOrFatal(cacheKind, key, analyzeSummaryCodec.Decode); ok {
+		sharing.analysisHits.Add(1)
 		return summary, nil // cache hit
 	}
 
@@ -592,7 +597,11 @@ func (an *analysisNode) cacheKey() file.Hash {
 	}
 
 	// type checked package
-	fmt.Fprintf(hasher, "package: %s\n", an.ph.key)
+	if root, ok := an.sharedAnalysisFolder(); ok {
+		an.writeSharedPackage(hasher, root)
+	} else {
+		fmt.Fprintf(hasher, "package: %s\n", an.ph.key)
+	}
 
 	// metadata errors: used for 'compiles' field
 	fmt.Fprintf(hasher, "errors: %d", len(an.ph.mp.Errors))
