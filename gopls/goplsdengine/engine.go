@@ -21,6 +21,27 @@ func SetLog(w io.Writer) {
 	debug.SetLogWriter(w)
 }
 
+// SetSharing enables or disables, for the whole process, the reuse of
+// type-checked packages between sessions whose worktrees hold the same
+// package at different paths.
+func SetSharing(enabled bool) {
+	cache.SetSharing(enabled)
+}
+
+// SetSharingRetention sets how many recently used shared packages the
+// process keeps alive after no session uses them.
+func SetSharingRetention(n int) {
+	cache.SetSharingRetention(n)
+}
+
+// Stats counts the type-checking work of the process.
+type Stats = cache.SharingStats
+
+// ReadStats returns the process-wide type-checking counters.
+func ReadStats() Stats {
+	return cache.GetSharingStats()
+}
+
 // Engine serves LSP sessions in the calling process. All sessions of one
 // engine use the same cache.
 type Engine struct {

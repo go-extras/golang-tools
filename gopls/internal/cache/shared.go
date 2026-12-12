@@ -1,0 +1,322 @@
+package cache
+
+// Sharing of type-checked packages between worktrees, for goplsd (#341).
+//
+// The package key includes absolute file URIs, so the same package checked
+// out twice has two keys. A shared key replaces the paths of files under the
+// view's folder by their paths relative to it, and combines the shared keys
+// of all dependencies. Packages with equal shared keys have the same files,
+// contents and dependencies at the same relative locations. A type-checked
+// package registered under its shared key is reused by another worktree
+// through a binding: the syntax trees and types are shared, and a new
+// FileSet names each file under the other worktree's folder at the same
+// base, so every position resolves to that worktree's files.
+
+import (
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"go/token"
+	"go/types"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"weak"
+
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/protocol"
+)
+
+// SharingStats counts the type-checking work of the process.
+type SharingStats struct {
+	// SyntaxChecks counts packages type-checked from syntax.
+	SyntaxChecks int64
+	// ImportChecks counts packages type-checked only to be imported.
+	ImportChecks int64
+	// SharedBinds counts syntax packages bound from another session's result
+	// instead of being type-checked.
+	SharedBinds int64
+	// SharedCores is the number of registered shared results still alive.
+	SharedCores int64
+	// AnalysisRuns counts packages whose analyzers ran because no cached
+	// result matched. Analysis results are not shared between worktrees.
+	AnalysisRuns int64
+	// Retained is the number of shared results kept alive by the
+	// retention limit, whether or not a session still uses them.
+	Retained int64
+}
+
+// DefaultSharingRetention is the number of recently used shared results
+// that the process keeps alive.
+const DefaultSharingRetention = 1024
+
+var sharing struct {
+	enabled      atomic.Bool
+	syntaxChecks atomic.Int64
+	importChecks atomic.Int64
+	sharedBinds  atomic.Int64
+	analysisRuns atomic.Int64
+
+	mu    sync.Mutex
+	cores map[file.Hash]weak.Pointer[sharedCore]
+	// recent holds strong references to the most recently used results, up
+	// to retain. A package that no session holds open is otherwise collected
+	// once its session releases it, before another worktree can bind it.
+	// Results beyond the limit stay available while a session uses them.
+	recent   *list.List
+	elements map[*sharedCore]*list.Element
+	retain   int
+}
+
+func init() {
+	sharing.retain = DefaultSharingRetention
+}
+
+// SetSharingRetention sets how many recently used shared results the
+// process keeps alive. Zero keeps only those that sessions still use.
+func SetSharingRetention(n int) {
+	sharing.mu.Lock()
+	defer sharing.mu.Unlock()
+	sharing.retain = max(n, 0)
+	trimRecentLocked()
+}
+
+// touchLocked marks core as recently used.
+func touchLocked(core *sharedCore) {
+	if sharing.recent == nil {
+		sharing.recent = list.New()
+		sharing.elements = make(map[*sharedCore]*list.Element)
+	}
+	if element, ok := sharing.elements[core]; ok {
+		sharing.recent.MoveToBack(element)
+	} else {
+		sharing.elements[core] = sharing.recent.PushBack(core)
+	}
+	trimRecentLocked()
+}
+
+func trimRecentLocked() {
+	for sharing.recent != nil && sharing.recent.Len() > sharing.retain {
+		oldest := sharing.recent.Front()
+		sharing.recent.Remove(oldest)
+		delete(sharing.elements, oldest.Value.(*sharedCore))
+	}
+}
+
+// SetSharing enables or disables the reuse of type-checked packages across
+// sessions for the whole process.
+func SetSharing(enabled bool) { sharing.enabled.Store(enabled) }
+
+// GetSharingStats returns the process-wide counters.
+func GetSharingStats() SharingStats {
+	sharing.mu.Lock()
+	alive := int64(0)
+	for key, core := range sharing.cores {
+		if core.Value() != nil {
+			alive++
+		} else {
+			delete(sharing.cores, key)
+		}
+	}
+	retained := int64(0)
+	if sharing.recent != nil {
+		retained = int64(sharing.recent.Len())
+	}
+	sharing.mu.Unlock()
+	return SharingStats{
+		Retained:     retained,
+		SyntaxChecks: sharing.syntaxChecks.Load(),
+		ImportChecks: sharing.importChecks.Load(),
+		SharedBinds:  sharing.sharedBinds.Load(),
+		SharedCores:  alive,
+		AnalysisRuns: sharing.analysisRuns.Load(),
+	}
+}
+
+// A sharedCore is a type-checked package that other sessions may bind. It
+// lives as long as some package value refers to it.
+type sharedCore struct {
+	pkg  *syntaxPackage
+	root protocol.DocumentURI // the folder that pkg's file names belong to
+}
+
+func lookupSharedCore(key file.Hash) *sharedCore {
+	sharing.mu.Lock()
+	defer sharing.mu.Unlock()
+	if core, ok := sharing.cores[key]; ok {
+		if value := core.Value(); value != nil {
+			touchLocked(value)
+			return value
+		}
+		delete(sharing.cores, key)
+	}
+	return nil
+}
+
+func registerSharedCore(key file.Hash, pkg *syntaxPackage, root protocol.DocumentURI) {
+	core := &sharedCore{pkg: pkg, root: root}
+	pkg.shared = core // the checked package keeps its core alive
+	sharing.mu.Lock()
+	defer sharing.mu.Unlock()
+	if sharing.cores == nil {
+		sharing.cores = make(map[file.Hash]weak.Pointer[sharedCore])
+	}
+	if existing, ok := sharing.cores[key]; !ok || existing.Value() == nil {
+		sharing.cores[key] = weak.Make(core)
+		touchLocked(core)
+	}
+}
+
+// sharedLocalPackageKey hashes inputs with the files under root named by
+// their relative paths. It reports false, and returns the ordinary key, if
+// the package cannot be relocated: when it has files outside root, cgo or
+// assembly files, or an ID that names an absolute path.
+func sharedLocalPackageKey(inputs *typeCheckInputs, root protocol.DocumentURI) (file.Hash, bool) {
+	prefix := string(root) + "/"
+	relocatable := root != "" && inputs.pkgPath != "unsafe" && len(inputs.asmFiles) == 0 &&
+		len(inputs.compiledGoFiles) == len(inputs.goFiles) && !strings.Contains(string(inputs.id), root.Path())
+	var compiled, gofiles []string
+	for _, fh := range inputs.compiledGoFiles {
+		compiled = append(compiled, string(fh.URI()))
+	}
+	for _, fh := range inputs.goFiles {
+		gofiles = append(gofiles, string(fh.URI()))
+		relocatable = relocatable && strings.HasPrefix(string(fh.URI()), prefix)
+	}
+	slices.Sort(compiled)
+	slices.Sort(gofiles)
+	if !relocatable || !slices.Equal(compiled, gofiles) {
+		return localPackageKey(inputs), false
+	}
+
+	hasher := sha256.New()
+	fmt.Fprintf(hasher, "shared package: %s %s %s\n", inputs.id, inputs.name, inputs.pkgPath)
+	fmt.Fprintf(hasher, "go %s\n", inputs.goVersion)
+	for _, impPath := range slices.Sorted(func(yield func(ImportPath) bool) {
+		for path := range inputs.depsByImpPath {
+			if !yield(path) {
+				return
+			}
+		}
+	}) {
+		fmt.Fprintf(hasher, "import %s %s\n", impPath, inputs.depsByImpPath[impPath])
+	}
+	fmt.Fprintf(hasher, "compiledGoFiles: %d\n", len(inputs.compiledGoFiles))
+	for _, fh := range inputs.compiledGoFiles {
+		fmt.Fprintf(hasher, "%s %s\n", strings.TrimPrefix(string(fh.URI()), prefix), fh.Identity().Hash)
+	}
+	wordSize := inputs.sizes.Sizeof(types.Typ[types.Int])
+	maxAlign := inputs.sizes.Alignof(types.NewPointer(types.Typ[types.Int64]))
+	fmt.Fprintf(hasher, "sizes: %d %d\n", wordSize, maxAlign)
+	fmt.Fprintf(hasher, "relatedInformation: %t\n", inputs.supportsRelatedInformation)
+	fmt.Fprintf(hasher, "linkTarget: %s\n", inputs.linkTarget)
+	fmt.Fprintf(hasher, "viewType: %d\n", inputs.viewType)
+	var hash file.Hash
+	hasher.Sum(hash[:0])
+	return hash, true
+}
+
+// sharedPackageKey combines a package's shared local key with the shared
+// keys of its direct dependencies, and so covers its transitive closure.
+// Unlike the package key, it does not prune unreachable dependencies: a
+// bound package resolves positions of every imported object through the
+// binding, so every dependency must be located identically.
+func sharedPackageKey(local file.Hash, deps map[PackageID]*handleNode) file.Hash {
+	hasher := sha256.New()
+	hasher.Write(local[:])
+	for _, id := range slices.Sorted(func(yield func(PackageID) bool) {
+		for id := range deps {
+			if !yield(id) {
+				return
+			}
+		}
+	}) {
+		fmt.Fprintf(hasher, "dep %s %x\n", id, deps[id].ph.sharedKey)
+	}
+	var hash file.Hash
+	hasher.Sum(hash[:0])
+	return hash
+}
+
+// bindSharedPackage presents core under ph's folder without type checking.
+func (b *typeCheckBatch) bindSharedPackage(ctx context.Context, core *sharedCore, ph *packageHandle) (*Package, error) {
+	src := core.pkg
+	fromURI, toURI := string(core.root), string(ph.shareRoot)
+	fromPath, toPath := core.root.Path(), ph.shareRoot.Path()
+	rename := func(name string) string {
+		if rest, ok := strings.CutPrefix(name, fromPath); ok && (rest == "" || rest[0] == '/' || rest[0] == '\\') {
+			return toPath + rest
+		}
+		return name
+	}
+
+	fset := token.NewFileSet()
+	var bindErr error
+	src.fset.Iterate(func(f *token.File) bool {
+		if f.Base() < fset.Base() {
+			bindErr = fmt.Errorf("shared file set is not ordered at %s", f.Name())
+			return false
+		}
+		twin := fset.AddFile(rename(f.Name()), f.Base(), f.Size())
+		twin.SetLines(f.Lines())
+		return true
+	})
+	if bindErr != nil {
+		return nil, bindErr
+	}
+
+	inputs := map[protocol.DocumentURI]bool{}
+	for _, fh := range ph.localInputs.compiledGoFiles {
+		inputs[fh.URI()] = true
+	}
+	rebind := func(files []*parsego.File) ([]*parsego.File, error) {
+		bound := make([]*parsego.File, len(files))
+		for i, pgf := range files {
+			rest, ok := strings.CutPrefix(string(pgf.URI), fromURI)
+			if !ok {
+				return nil, fmt.Errorf("shared file %s is outside %s", pgf.URI, fromURI)
+			}
+			uri := protocol.DocumentURI(toURI + rest)
+			if !inputs[uri] {
+				return nil, fmt.Errorf("shared file %s is not an input of %s", uri, ph.mp.ID)
+			}
+			tok := fset.File(token.Pos(pgf.Tok.Base()))
+			if tok == nil || tok.Size() != pgf.Tok.Size() {
+				return nil, fmt.Errorf("shared file %s has no twin", pgf.URI)
+			}
+			bound[i] = pgf.Rebind(uri, tok)
+		}
+		return bound, nil
+	}
+	pkg := &syntaxPackage{
+		id:         ph.localInputs.id,
+		fset:       fset,
+		types:      src.types,
+		typesInfo:  src.typesInfo,
+		typesSizes: src.typesSizes,
+		importMap:  src.importMap,
+		shared:     core,
+	}
+	var err error
+	if pkg.goFiles, err = rebind(src.goFiles); err != nil {
+		return nil, err
+	}
+	if pkg.compiledGoFiles, err = rebind(src.compiledGoFiles); err != nil {
+		return nil, err
+	}
+	for _, pgf := range pkg.compiledGoFiles {
+		if pgf.ParseErr != nil {
+			pkg.parseErrors = append(pkg.parseErrors, pgf.ParseErr)
+		}
+	}
+	for _, e := range src.typeErrors {
+		e.Fset = fset
+		pkg.typeErrors = append(pkg.typeErrors, e)
+	}
+	pkg.diagnostics = packageDiagnostics(ctx, pkg, ph.localInputs)
+	sharing.sharedBinds.Add(1)
+	return &Package{ph.mp, ph.loadDiagnostics, pkg}, nil
+}

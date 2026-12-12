@@ -69,6 +69,10 @@ type syntaxPackage struct {
 
 	testsOnce sync.Once
 	_tests    *testfuncs.Index // only used by the tests method
+
+	// shared is the shared result that this package was checked into or
+	// bound from, if any. It keeps that result alive for other sessions.
+	shared *sharedCore
 }
 
 func (p *syntaxPackage) xrefs(enc *objectpath.Encoder) *xrefs.Index {

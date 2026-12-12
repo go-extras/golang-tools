@@ -613,6 +613,7 @@ func (an *analysisNode) cacheKey() file.Hash {
 // Postcondition: on success, the analyzeSummary.Actions
 // key set is {a.Name for a in analyzers}.
 func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
+	sharing.analysisRuns.Add(1)
 	// Type-check the package syntax.
 	pkg, err := an.typeCheck(ctx)
 	if err != nil {
