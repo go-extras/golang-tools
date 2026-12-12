@@ -13,12 +13,13 @@ package cache
 // base, so every position resolves to that worktree's files.
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"go/token"
-	"go/types"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -306,11 +307,15 @@ func sharedLocalPackageKey(inputs *typeCheckInputs, root protocol.DocumentURI) (
 	}
 	fmt.Fprintf(hasher, "compiledGoFiles: %d\n", len(inputs.compiledGoFiles))
 	for _, fh := range inputs.compiledGoFiles {
+		// Relative //line paths depend on the directory that parsed them.
+		// Rebinding just the physical token file cannot recover their origin.
+		src, err := fh.Content()
+		if err != nil || bytes.Contains(src, []byte("//line ")) || bytes.Contains(src, []byte("/*line ")) {
+			return localPackageKey(inputs), false
+		}
 		fmt.Fprintf(hasher, "%s %s\n", strings.TrimPrefix(string(fh.URI()), prefix), fh.Identity().Hash)
 	}
-	wordSize := inputs.sizes.Sizeof(types.Typ[types.Int])
-	maxAlign := inputs.sizes.Alignof(types.NewPointer(types.Typ[types.Int64]))
-	fmt.Fprintf(hasher, "sizes: %d %d\n", wordSize, maxAlign)
+	writeSizes(hasher, inputs.sizes)
 	fmt.Fprintf(hasher, "relatedInformation: %t\n", inputs.supportsRelatedInformation)
 	fmt.Fprintf(hasher, "linkTarget: %s\n", inputs.linkTarget)
 	fmt.Fprintf(hasher, "viewType: %d\n", inputs.viewType)
@@ -346,27 +351,22 @@ func (b *typeCheckBatch) bindSharedPackage(ctx context.Context, core *sharedCore
 	src := core.pkg
 	fromURI, toURI := string(core.root), string(ph.shareRoot)
 	fromPath, toPath := core.root.Path(), ph.shareRoot.Path()
-	rename := func(name string) string {
-		if rest, ok := strings.CutPrefix(name, fromPath); ok && (rest == "" || rest[0] == '/' || rest[0] == '\\') {
-			return toPath + rest
-		}
-		return name
-	}
-
 	fset := token.NewFileSet()
-	var bindErr error
+	var unchanged []*token.File
 	src.fset.Iterate(func(f *token.File) bool {
-		if f.Base() < fset.Base() {
-			bindErr = fmt.Errorf("shared file set is not ordered at %s", f.Name())
-			return false
+		name := relocateFileName(f.Name(), fromPath, toPath)
+		if name == f.Name() {
+			unchanged = append(unchanged, f)
+			return true
 		}
-		twin := fset.AddFile(rename(f.Name()), f.Base(), f.Size())
+		twin := fset.AddFile(name, f.Base(), f.Size())
 		twin.SetLines(f.Lines())
 		return true
 	})
-	if bindErr != nil {
-		return nil, bindErr
-	}
+	// Iteration visits disjoint position ranges in order. Install the original
+	// dependency files after AddFile so their bases don't constrain the twins.
+	// Reusing these files also preserves their line directives.
+	fset.AddExistingFiles(unchanged...)
 
 	inputs := map[protocol.DocumentURI]bool{}
 	for _, fh := range ph.localInputs.compiledGoFiles {
@@ -419,4 +419,13 @@ func (b *typeCheckBatch) bindSharedPackage(ctx context.Context, core *sharedCore
 	pkg.diagnostics = packageDiagnostics(ctx, pkg, ph.localInputs)
 	sharing.sharedBinds.Add(1)
 	return &Package{ph.mp, ph.loadDiagnostics, pkg}, nil
+}
+
+// relocateFileName rebinds paths in a shared checkout while preserving
+// paths outside it, including siblings with a common directory prefix.
+func relocateFileName(name, from, to string) string {
+	if rest, ok := strings.CutPrefix(name, from); ok && (rest == "" || os.IsPathSeparator(rest[0])) {
+		return to + rest
+	}
+	return name
 }

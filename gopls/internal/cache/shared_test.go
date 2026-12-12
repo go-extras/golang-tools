@@ -1,17 +1,410 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/token"
+	"go/types"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
+	"golang.org/x/tools/go/types/objectpath"
+	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/cache/typerefs"
 	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/filecache"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/util/persistent"
 )
+
+func TestSharedTyperefsFollowContentAndImports(t *testing.T) {
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+
+	const path = "example.test/dep"
+	id := PackageID("example.test/typerefs-" + rand.Text())
+	imports := map[ImportPath]*metadata.Package{path: {ID: path, Name: "dep"}}
+	source := []byte("package sample\nimport \"example.test/dep\"\ntype Export = dep.First\n")
+	root := t.TempDir()
+	from := []file.Handle{makeFakeFileHandle(protocol.URIFromPath(filepath.Join(root, "first", "p.go")), source)}
+	to := []file.Handle{makeFakeFileHandle(protocol.URIFromPath(filepath.Join(root, "second", "p.go")), source)}
+	firstCache, secondCache := newParseCache(0), newParseCache(0)
+	t.Cleanup(firstCache.stop)
+	t.Cleanup(secondCache.stop)
+	first, second := &Snapshot{view: &View{parseCache: firstCache}}, &Snapshot{view: &View{parseCache: secondCache}}
+	want, err := first.typerefData(t.Context(), id, imports, from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Publish the result synchronously so the test doesn't depend on when the
+	// first call's background file-cache write finishes.
+	if err := filecache.Set(typerefsKind, typerefsKey(id, imports, from), want); err != nil {
+		t.Fatal(err)
+	}
+	before := sharing.parses.Load()
+	got, err := second.typerefData(t.Context(), id, imports, to)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("identical sibling type references: equal=%t, err=%v", bytes.Equal(got, want), err)
+	}
+	if n := sharing.parses.Load() - before; n != 0 {
+		t.Errorf("identical sibling parsed %d files; want a cached index", n)
+	}
+	changedSource := bytes.ReplaceAll(source, []byte("First"), []byte("Second"))
+	changedFile := []file.Handle{makeFakeFileHandle(to[0].URI(), changedSource)}
+	changedImports := map[ImportPath]*metadata.Package{path: {ID: "example.test/replacement", Name: "dep"}}
+	for _, change := range []struct {
+		name    string
+		imports map[ImportPath]*metadata.Package
+		files   []file.Handle
+	}{
+		{"edited source", imports, changedFile},
+		{"different resolved import", changedImports, to},
+	} {
+		got, err := second.typerefData(t.Context(), id, change.imports, change.files)
+		if err != nil || bytes.Equal(got, want) {
+			t.Errorf("%s: type references did not change: equal=%t, err=%v", change.name, bytes.Equal(got, want), err)
+		}
+	}
+}
+
+func BenchmarkSiblingTyperefData(b *testing.B) {
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	b.Cleanup(func() { SetSharing(previous) })
+
+	const path = "example.test/dep"
+	id := PackageID("example.test/typerefs-" + rand.Text())
+	imports := map[ImportPath]*metadata.Package{path: {ID: path, Name: "dep"}}
+	source := []byte("package sample\nimport \"example.test/dep\"\n")
+	for i := range 1500 {
+		source = fmt.Appendf(source, "type Item%d = dep.Type\n", i)
+	}
+	root := b.TempDir()
+	files := []file.Handle{makeFakeFileHandle(protocol.URIFromPath(filepath.Join(root, "seed.go")), source)}
+	cache := newParseCache(0)
+	b.Cleanup(cache.stop)
+	snapshot := &Snapshot{view: &View{parseCache: cache}}
+	data, err := snapshot.typerefData(b.Context(), id, imports, files)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := filecache.Set(typerefsKind, typerefsKey(id, imports, files), data); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		uri := protocol.URIFromPath(filepath.Join(root, fmt.Sprintf("sibling-%d", i), "p.go"))
+		if _, err := snapshot.typerefData(b.Context(), id, imports, []file.Handle{makeFakeFileHandle(uri, source)}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestBindSharedPackageReusesOutboundIndex(t *testing.T) {
+	core, target := sharedXrefsFixture(t, 2)
+	batch := new(typeCheckBatch)
+	bound, err := batch.bindSharedPackage(t.Context(), core, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, sibling := core.pkg.xrefs(&batch.encoder), bound.pkg.xrefs(&batch.encoder)
+	if original != sibling {
+		t.Error("binding a worktree rebuilt its outbound cross-reference index")
+	}
+	targets := map[PackagePath]map[objectpath.Path]struct{}{"example.test/dep": {"Value": {}}}
+	locs := sibling.Lookup(bound.Metadata(), targets)
+	want := []protocol.Location{
+		{URI: target.mp.CompiledGoFiles[0], Range: protocol.Range{Start: protocol.Position{Line: 2, Character: 16}, End: protocol.Position{Line: 2, Character: 21}}},
+		{URI: target.mp.CompiledGoFiles[0], Range: protocol.Range{Start: protocol.Position{Line: 3, Character: 16}, End: protocol.Position{Line: 3, Character: 21}}},
+	}
+	if !slices.Equal(locs, want) {
+		t.Errorf("sibling outbound references = %v; want %v", locs, want)
+	}
+}
+
+func sharedTestHandle(t *testing.T, root, uri protocol.DocumentURI, id PackageID, name PackageName, source []byte, dep *packageHandle) *packageHandle {
+	t.Helper()
+	mp := &metadata.Package{
+		ID: id, PkgPath: PackagePath(id), Name: name,
+		GoFiles: []protocol.DocumentURI{uri}, CompiledGoFiles: []protocol.DocumentURI{uri},
+	}
+	files := []file.Handle{makeFakeFileHandle(uri, source)}
+	inputs := &typeCheckInputs{
+		id: id, pkgPath: mp.PkgPath, name: mp.Name, goFiles: files, compiledGoFiles: files,
+		sizes: types.SizesFor("gc", "amd64"),
+	}
+	var deps map[PackageID]*handleNode
+	if dep != nil {
+		inputs.depsByImpPath = map[ImportPath]PackageID{ImportPath(dep.mp.PkgPath): dep.mp.ID}
+		mp.DepsByPkgPath = map[PackagePath]PackageID{dep.mp.PkgPath: dep.mp.ID}
+		deps = map[PackageID]*handleNode{dep.mp.ID: {ph: dep}}
+	}
+	local, shareable := sharedLocalPackageKey(inputs, root)
+	if !shareable {
+		t.Fatal("fixture is not shareable")
+	}
+	return &packageHandle{
+		mp: mp, localInputs: inputs, state: validKey, key: localPackageKey(inputs),
+		shareable: true, shareRoot: root, sharedKey: sharedPackageKey(local, deps),
+	}
+}
+
+func sharedTestSnapshot(t *testing.T, cache *parseCache, handle, dep *packageHandle) *Snapshot {
+	id := handle.mp.ID
+	packages := new(persistent.Map[PackageID, *packageHandle])
+	t.Cleanup(packages.Destroy)
+	packages.Set(id, handle, nil)
+	meta := map[PackageID]*metadata.Package{id: handle.mp}
+	if dep != nil {
+		packages.Set(dep.mp.ID, dep, nil)
+		meta[dep.mp.ID] = dep.mp
+	}
+	return &Snapshot{
+		view:     &View{viewDefinition: new(viewDefinition), parseCache: cache, pkgIndex: typerefs.NewPackageIndex()},
+		meta:     &metadata.Graph{Packages: meta},
+		packages: packages,
+	}
+}
+
+func TestReferencesReuseSiblingIndexWithoutSyntax(t *testing.T) {
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+
+	core, sibling := sharedXrefsFixture(t, 2)
+	cache := newParseCache(0)
+	t.Cleanup(cache.stop)
+	const depPath = "example.test/dep"
+	newDependency := func(root protocol.DocumentURI) *packageHandle {
+		uri := protocol.URIFromPath(filepath.Join(root.Path(), "dep", "dep.go"))
+		return sharedTestHandle(t, root, uri, depPath, "dep", []byte("package dep\nvar Value int\n"), nil)
+	}
+	source := core.pkg.compiledGoFiles[0]
+	id := sibling.mp.ID
+	first := sharedTestHandle(t, core.root, source.URI, id, "sample", source.Src, newDependency(core.root))
+	storePackageResults(t.Context(), first, &Package{metadata: first.mp, pkg: core.pkg}, new(objectpath.Encoder))
+
+	siblingFile := sibling.mp.CompiledGoFiles[0]
+	targets := map[PackagePath]map[objectpath.Path]struct{}{depPath: {"Value": {}}}
+	references := func(handle, dep *packageHandle) []protocol.Location {
+		t.Helper()
+		snapshot := sharedTestSnapshot(t, cache, handle, dep)
+		result, err := snapshot.References(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result[0].Lookup(targets)
+	}
+
+	dep := newDependency(sibling.shareRoot)
+	same := sharedTestHandle(t, sibling.shareRoot, siblingFile, id, "sample", source.Src, dep)
+	if same.key == first.key || same.sharedKey != first.sharedKey {
+		t.Fatal("sibling did not get a distinct checkout key and a shared content key")
+	}
+	before := GetSharingStats()
+	got := references(same, dep)
+	after := GetSharingStats()
+	if after.SyntaxChecks != before.SyntaxChecks || after.SharedBinds != before.SharedBinds {
+		t.Errorf("sibling read ran %d type checks and %d binds; want zero",
+			after.SyntaxChecks-before.SyntaxChecks, after.SharedBinds-before.SharedBinds)
+	}
+	want := core.pkg.xrefs(new(objectpath.Encoder)).Lookup(same.mp, targets)
+	if len(want) != 2 || !slices.Equal(got, want) {
+		t.Errorf("sibling references = %v; want %v", got, want)
+	}
+	changed := sharedTestHandle(t, sibling.shareRoot, siblingFile, id, "sample", []byte("package sample\nvar Idle = 0\n"), nil)
+	if got := references(changed, nil); len(got) != 0 {
+		t.Errorf("references after removing uses = %v; want none", got)
+	}
+}
+
+func TestPackageDiagnosticsReuseCleanSibling(t *testing.T) {
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+	cache := newParseCache(0)
+	t.Cleanup(cache.stop)
+
+	id := PackageID("example.test/client-" + rand.Text())
+	const source = "package p\nimport \"example.test/dep\"\nvar _ int = dep.Value\n"
+	const good = "package dep\nvar Value int\n"
+	build := func(src, dependency string) (*Snapshot, *packageHandle, protocol.DocumentURI) {
+		root := protocol.URIFromPath(t.TempDir())
+		file := protocol.URIFromPath(filepath.Join(root.Path(), "p.go"))
+		depFile := protocol.URIFromPath(filepath.Join(root.Path(), "dep", "dep.go"))
+		dep := sharedTestHandle(t, root, depFile, "example.test/dep", "dep", []byte(dependency), nil)
+		ph := sharedTestHandle(t, root, file, id, "p", []byte(src), dep)
+		return sharedTestSnapshot(t, cache, ph, dep), ph, file
+	}
+
+	// Publish synchronously to avoid depending on the background write.
+	first, origin, _ := build(source, good)
+	pkgs, err := first.TypeCheck(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pkgs[0].pkg.diagnostics; len(got) != 0 {
+		t.Fatalf("unexpected diagnostics in first worktree: %v", got)
+	}
+	storePackageResults(t.Context(), origin, pkgs[0], new(objectpath.Encoder))
+
+	sibling, same, uri := build(source, good)
+	local := &Diagnostic{URI: uri, Message: "checkout-specific load error"}
+	same.loadDiagnostics = []*Diagnostic{local}
+	before := GetSharingStats()
+	got, err := sibling.PackageDiagnostics(t.Context(), id)
+	if err != nil || len(got) != 1 || !slices.Equal(got[uri], same.loadDiagnostics) {
+		t.Fatalf("sibling diagnostics = %v, %v; want only its own load error", got, err)
+	}
+	after := GetSharingStats()
+	if after.SyntaxChecks != before.SyntaxChecks || after.SharedBinds != before.SharedBinds {
+		t.Errorf("clean sibling repeated %d checks and %d binds", after.SyntaxChecks-before.SyntaxChecks, after.SharedBinds-before.SharedBinds)
+	}
+	for _, tc := range []struct{ name, src, dep string }{
+		{"parse error", source + "var x =\n", good},
+		{"type error", source + "var _ int = false\n", good},
+		{"changed dependency", source, "package dep\nvar Value string\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 2 {
+				broken, _, file := build(tc.src, tc.dep)
+				got, err := broken.PackageDiagnostics(t.Context(), id)
+				if err != nil || len(got) != 1 || len(got[file]) == 0 || got[file][0].URI != file {
+					t.Fatalf("diagnostics = %v, %v; want a current error in %s", got, err, file)
+				}
+			}
+		})
+	}
+	restored, _, _ := build(source, good)
+	if got, err := restored.PackageDiagnostics(t.Context(), id); err != nil || len(got) != 0 {
+		t.Fatalf("diagnostics after repair = %v, %v", got, err)
+	}
+}
+
+func BenchmarkBindSharedPackageOutboundIndex(b *testing.B) {
+	core, target := sharedXrefsFixture(b, 1500)
+	batch := new(typeCheckBatch)
+	core.pkg.xrefs(&batch.encoder) // A previously queried worktree already has an index.
+	b.ReportAllocs()
+	for b.Loop() {
+		bound, err := batch.bindSharedPackage(b.Context(), core, target)
+		if err != nil {
+			b.Fatal(err)
+		}
+		bound.pkg.xrefs(&batch.encoder).Encode()
+	}
+}
+
+func sharedXrefsFixture(t testing.TB, references int) (*sharedCore, *packageHandle) {
+	t.Helper()
+	const id = "example.test/sample"
+	root := t.TempDir()
+	from := protocol.URIFromPath(filepath.Join(root, "first"))
+	to := protocol.URIFromPath(filepath.Join(root, "second"))
+	input := []byte("package sample\nimport \"example.test/dep\"\n")
+	for i := range references {
+		input = fmt.Appendf(input, "var Item%d = dep.Value\n", i)
+	}
+	fset := token.NewFileSet()
+	parsed, _ := parsego.Parse(t.Context(), fset, protocol.URIFromPath(filepath.Join(from.Path(), "p.go")), input, parsego.Full, false)
+	dep := types.NewPackage("example.test/dep", "dep")
+	dep.Scope().Insert(types.NewVar(token.NoPos, dep, "Value", types.Typ[types.Int]))
+	dep.MarkComplete()
+	config := types.Config{Importer: importerFunc(func(string) (*types.Package, error) { return dep, nil })}
+	info := &types.Info{Defs: make(map[*ast.Ident]types.Object), Uses: make(map[*ast.Ident]types.Object), Implicits: make(map[ast.Node]types.Object)}
+	typed, err := config.Check(id, fset, []*ast.File{parsed.File}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []*parsego.File{parsed}
+	core := &sharedCore{root: from, pkg: &syntaxPackage{fset: fset, goFiles: files, compiledGoFiles: files, types: typed, typesInfo: info}}
+	core.pkg.shared = core
+	targetFile := protocol.URIFromPath(filepath.Join(to.Path(), "p.go"))
+	target := &packageHandle{
+		mp: &metadata.Package{ID: id, PkgPath: id, CompiledGoFiles: []protocol.DocumentURI{targetFile}}, shareRoot: to,
+		localInputs: &typeCheckInputs{id: id, compiledGoFiles: []file.Handle{makeFakeFileHandle(targetFile, input)}},
+	}
+	return core, target
+}
+
+func TestBindSharedPackageKeepsExternalPositions(t *testing.T) {
+	core, target, external := sharedBindingFixture(t, 3)
+	pkg, err := new(typeCheckBatch).bindSharedPackage(t.Context(), core, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := core.pkg.compiledGoFiles[0]
+	relocated := pkg.pkg.compiledGoFiles[0]
+	wantURI := target.localInputs.compiledGoFiles[0].URI()
+	if relocated.URI != wantURI || relocated.Tok.Name() != wantURI.Path() || relocated.File != source.File {
+		t.Fatalf("bound Go file resolves to %s (%s); want %s and the original AST", relocated.URI, relocated.Tok.Name(), wantURI)
+	}
+	position := external.Pos(3)
+	want := external.PositionFor(position, true)
+	if actual := pkg.pkg.fset.PositionFor(position, true); actual != want {
+		t.Errorf("bound dependency position = %v; want %v", actual, want)
+	}
+	if actual := pkg.pkg.fset.File(position); actual != external {
+		t.Error("binding a worktree cloned an unchanged dependency token file")
+	}
+}
+
+func BenchmarkBindSharedPackagePositions(b *testing.B) {
+	core, target, _ := sharedBindingFixture(b, 1024)
+	batch := new(typeCheckBatch)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := batch.bindSharedPackage(b.Context(), core, target); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// sharedBindingFixture builds a type checker's source position set with one
+// worktree file and external files, including one with adjusted positions.
+func sharedBindingFixture(t testing.TB, dependencies int) (*sharedCore, *packageHandle, *token.File) {
+	t.Helper()
+	root := t.TempDir()
+	from := protocol.URIFromPath(filepath.Join(root, "first"))
+	to := protocol.URIFromPath(filepath.Join(root, "second"))
+	fset := token.NewFileSet()
+	name := protocol.URIFromPath(filepath.Join(from.Path(), "p.go"))
+	input := []byte("package sample\n")
+	parsed, _ := parsego.Parse(t.Context(), fset, name, input, parsego.Full, false)
+	if parsed.ParseErr != nil {
+		t.Fatal(parsed.ParseErr)
+	}
+	var external *token.File
+	for i := range dependencies {
+		// Its directory has the same prefix as the first worktree.
+		file := fset.AddFile(filepath.Join(root, "first-cache", fmt.Sprintf("dep%d.go", i)), -1, 150)
+		file.SetLines([]int{0, 40, 100})
+		if i == 0 {
+			external = file
+			external.AddLineColumnInfo(1, filepath.Join(root, "schema.txt"), 12, 4)
+		}
+	}
+
+	const packageID = "example.test/sample"
+	target := &packageHandle{
+		mp: &metadata.Package{ID: packageID}, shareRoot: to,
+		localInputs: &typeCheckInputs{id: packageID, compiledGoFiles: []file.Handle{
+			makeFakeFileHandle(protocol.URIFromPath(filepath.Join(to.Path(), "p.go")), input),
+		}},
+	}
+	files := []*parsego.File{parsed}
+	core := &sharedCore{root: from, pkg: &syntaxPackage{fset: fset, goFiles: files, compiledGoFiles: files}}
+	return core, target, external
+}
 
 func TestSharingRetentionBudget(t *testing.T) {
 	sharing.mu.Lock()
@@ -141,4 +534,119 @@ func TestClaimSharedCheck(t *testing.T) {
 		t.Fatalf("claim after registration = %p, %v, %v; want the registered core", got, release3 != nil, err)
 	}
 	runtime.KeepAlive(pkg)
+}
+
+// A trailing zero-size field occupies space in gc even when gccgo has the
+// same word size and alignment. A clean marker must respect that difference.
+func TestDiagnosticsRespectCompilerLayout(t *testing.T) {
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+	cache := newParseCache(0)
+	t.Cleanup(cache.stop)
+	id := PackageID("example.test/size-" + rand.Text())
+	const source = "package p\nimport \"unsafe\"\nvar _ [unsafe.Sizeof(struct{ a int64; b struct{} }{}) - 16]byte\n"
+	dep := &packageHandle{mp: &metadata.Package{ID: "unsafe", PkgPath: "unsafe", Name: "unsafe"}, state: validKey}
+	build := func(root protocol.DocumentURI, compiler string) (*Snapshot, *packageHandle) {
+		file := protocol.URIFromPath(filepath.Join(root.Path(), "p.go"))
+		ph := sharedTestHandle(t, root, file, id, "p", []byte(source), dep)
+		ph.localInputs.sizes = types.SizesFor(compiler, "amd64")
+		ph.key = localPackageKey(ph.localInputs)
+		local, ok := sharedLocalPackageKey(ph.localInputs, root)
+		if !ok {
+			t.Fatal("package should be shareable")
+		}
+		ph.sharedKey = sharedPackageKey(local, map[PackageID]*handleNode{"unsafe": {ph: dep}})
+		return sharedTestSnapshot(t, cache, ph, dep), ph
+	}
+	root := protocol.URIFromPath(t.TempDir())
+	first, origin := build(root, "gc")
+	pkgs, err := first.TypeCheck(t.Context(), id)
+	if err != nil || len(pkgs[0].pkg.typeErrors) != 0 {
+		t.Fatalf("gc should accept the array bound: %v", err)
+	}
+	storePackageResults(t.Context(), origin, pkgs[0], new(objectpath.Encoder))
+	_, local := build(root, "gccgo")
+	if local.key == origin.key {
+		t.Error("checkout-local keys conflate gc and gccgo")
+	}
+	second, other := build(protocol.URIFromPath(t.TempDir()), "gccgo")
+	diags, err := second.PackageDiagnostics(t.Context(), id)
+	if err != nil || len(diags[other.mp.CompiledGoFiles[0]]) == 0 {
+		t.Fatalf("expected a gccgo array bound error, got %v, %v", diags, err)
+	}
+}
+
+type unreadableInput struct{ file.Handle }
+
+func (unreadableInput) Content() ([]byte, error) { return nil, errors.New("temporary read failure") }
+
+func TestFailedImportStaysInItsBatch(t *testing.T) {
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+	cache := newParseCache(0)
+	t.Cleanup(cache.stop)
+	for _, nested := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested=%t", nested), func(t *testing.T) {
+			id := PackageID("example.test/client-" + rand.Text())
+			build := func(fail bool) *Package {
+				root := protocol.URIFromPath(t.TempDir())
+				makeHandle := func(name string, src string, dep *packageHandle) *packageHandle {
+					uri := protocol.URIFromPath(filepath.Join(root.Path(), name, "p.go"))
+					return sharedTestHandle(t, root, uri, id+"/"+PackageID(name), PackageName(name), []byte(src), dep)
+				}
+				leaf := makeHandle("leaf", "package leaf\nconst Value = 1", nil)
+				if fail {
+					files := leaf.localInputs.compiledGoFiles
+					files[0] = unreadableInput{files[0]}
+				}
+				handles := map[PackageID]*packageHandle{leaf.mp.ID: leaf}
+				importing := func(name string, dep *packageHandle) *packageHandle {
+					src := fmt.Sprintf("package %s\nimport %q\nconst Value = %s.Value", name, dep.mp.PkgPath, dep.mp.Name)
+					ph := makeHandle(name, src, dep)
+					handles[ph.mp.ID] = ph
+					return ph
+				}
+				dep := leaf
+				if nested {
+					dep = importing("middle", leaf)
+				}
+				client := importing("client", dep)
+				b := newTypeCheckBatch(cache, false)
+				b.addHandles(handles)
+				p, err := b.getPackage(t.Context(), client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			broken := build(true)
+			if broken.pkg.shared != nil {
+				t.Error("published a shared core after a dependency read failed")
+			}
+			recovered := build(false)
+			if got := recovered.pkg.typeErrors; len(got) != 0 {
+				t.Fatalf("healthy sibling inherited import errors: %v", got)
+			}
+			if got := recovered.Types().Scope().Lookup("Value").Type(); got == types.Typ[types.Invalid] {
+				t.Fatal("healthy sibling inherited an invalid exported constant")
+			}
+			runtime.KeepAlive(broken)
+		})
+	}
+}
+
+func TestSharedKeyKeepsLineDirectivesLocal(t *testing.T) {
+	root := protocol.URIFromPath(t.TempDir())
+	uri := protocol.URIFromPath(filepath.Join(root.Path(), "generated.go"))
+	for _, directive := range []string{"//line schema.proto:10", "/*line schema.proto:10*/"} {
+		input := makeFakeFileHandle(uri, []byte("package sample\n"+directive+"\nvar Value int\n"))
+		files := []file.Handle{input}
+		inputs := &typeCheckInputs{id: "sample", pkgPath: "sample", name: "sample",
+			sizes: types.SizesFor("gc", "amd64"), goFiles: files, compiledGoFiles: files}
+		if key, ok := sharedLocalPackageKey(inputs, root); ok || key != localPackageKey(inputs) {
+			t.Errorf("shared %q across worktrees", directive)
+		}
+	}
 }

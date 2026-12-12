@@ -698,6 +698,9 @@ func (an *analysisNode) typeCheck(ctx context.Context) (*analysisPackage, error)
 	if err != nil {
 		return nil, err
 	}
+	if err := an.batch.importFailure(an.ph.mp.ID); err != nil {
+		return nil, err // do not cache analysis of a transiently incomplete graph
+	}
 
 	compiles := len(an.ph.mp.Errors) == 0 && len(ppkg.TypeErrors()) == 0
 

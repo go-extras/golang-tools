@@ -76,6 +76,11 @@ type syntaxPackage struct {
 }
 
 func (p *syntaxPackage) xrefs(enc *objectpath.Encoder) *xrefs.Index {
+	if p.shared != nil && p != p.shared.pkg {
+		// The shared package preserves compiled file order. The index stores
+		// file indexes and ranges; Lookup resolves them using local metadata.
+		return p.shared.pkg.xrefs(enc)
+	}
 	p.xrefsOnce.Do(func() {
 		p._xrefs = xrefs.NewIndex(enc, p.types, p.typesInfo, p.compiledGoFiles, p.asmFiles)
 	})

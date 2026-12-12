@@ -562,10 +562,12 @@ func (s *Snapshot) Overlays() []*overlay {
 // the file cache.
 const (
 	xrefsKind       = "xrefs"
+	sharedXrefsKind = "shared-xrefs-v1"
 	methodSetsKind  = "methodsets"
 	testsKind       = "tests"
 	exportDataKind  = "export"
 	diagnosticsKind = "diagnostics"
+	sharedCleanKind = "shared-clean-v1"
 	typerefsKind    = "typerefs"
 	symbolsKind     = "symbols"
 )
@@ -589,6 +591,14 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 		}
 	}
 	pre := func(_ int, ph *packageHandle) bool {
+		// Equivalent worktrees can reuse a clean parse and type check.
+		// Load diagnostics still come from this snapshot's own metadata.
+		if ph.shareable && sharing.enabled.Load() {
+			if diags, ok := filecache.GetOrFatal(sharedCleanKind, ph.sharedKey, decodeDiagnostics); ok && len(diags) == 0 {
+				collect(ph.loadDiagnostics)
+				return false
+			}
+		}
 		if diags, ok := filecache.GetOrFatal(diagnosticsKind, ph.key, decodeDiagnostics); ok {
 			collect(ph.loadDiagnostics)
 			collect(diags)
@@ -603,6 +613,15 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 	return perFile, s.forEachPackage(ctx, ids, pre, post)
 }
 
+// xrefsCacheKey uses the location-independent package identity when Lookup
+// can resolve the encoded file indexes against an equivalent local file order.
+func xrefsCacheKey(ph *packageHandle) (string, file.Hash) {
+	if ph.shareable && sharing.enabled.Load() {
+		return sharedXrefsKind, ph.sharedKey
+	}
+	return xrefsKind, ph.key
+}
+
 // References returns cross-reference indexes for the specified packages.
 //
 // If these indexes cannot be loaded from cache, the requested packages may
@@ -615,7 +634,8 @@ func (s *Snapshot) References(ctx context.Context, ids ...PackageID) ([]xrefInde
 
 	indexes := make([]xrefIndex, len(ids))
 	pre := func(i int, ph *packageHandle) bool {
-		if idx, ok := filecache.GetOrFatal(xrefsKind, ph.key, xrefs.Decode); ok {
+		kind, key := xrefsCacheKey(ph)
+		if idx, ok := filecache.GetOrFatal(kind, key, xrefs.Decode); ok {
 			indexes[i] = xrefIndex{mp: ph.mp, idx: idx}
 			return false
 		}
