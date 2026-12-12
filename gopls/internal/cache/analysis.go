@@ -598,6 +598,8 @@ func (an *analysisNode) cacheKey() file.Hash {
 	// type checked package
 	if root, ok := an.sharedAnalysisFolder(); ok {
 		an.writeSharedPackage(hasher, root)
+	} else if sharing.enabled.Load() {
+		an.writeClosure(hasher)
 	} else {
 		fmt.Fprintf(hasher, "package: %s\n", an.ph.key)
 	}

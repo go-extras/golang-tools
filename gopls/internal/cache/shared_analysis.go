@@ -63,6 +63,18 @@ func (an *analysisNode) writeSharedPackage(w io.Writer, root protocol.DocumentUR
 	}
 }
 
+// writeClosure writes the identity of a package that is not relocated.
+//
+// The package key covers only the dependencies that type references reach
+// from the package, and the reached set depends on which package handles
+// are evaluated together: the same module-cache package gets different
+// keys in different worktrees, and its analysis runs again in each. The
+// shared key of a package that cannot be relocated covers its absolute
+// inputs and all its dependencies, and does not vary that way.
+func (an *analysisNode) writeClosure(w io.Writer) {
+	fmt.Fprintf(w, "package closure: %x\n", an.ph.sharedKey)
+}
+
 // runShared is runCached for a package whose results are shared. Callers
 // that join a run in progress receive it under their own folder.
 func (an *analysisNode) runShared(ctx context.Context, key file.Hash, root protocol.DocumentURI) (*analyzeSummary, error) {
