@@ -8,9 +8,12 @@ import (
 	"io"
 	"net"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/debug"
 	"golang.org/x/tools/gopls/internal/lsprpc"
+	goplsmcp "golang.org/x/tools/gopls/internal/mcp"
 	"golang.org/x/tools/internal/jsonrpc2"
 )
 
@@ -57,4 +60,17 @@ func New() *Engine {
 // connection ends or ctx is done.
 func (e *Engine) ServeLSP(ctx context.Context, conn net.Conn) error {
 	return e.server.ServeStream(ctx, jsonrpc2.NewConn(jsonrpc2.NewHeaderStream(conn)))
+}
+
+// MCPServer returns a server for the native MCP tools of the LSP session
+// with the given ID, as gopls/handshake reports it on that session's
+// connection. It returns nil if the engine is not serving that session.
+// The caller connects it to a transport of its choice; the server answers
+// against the session's current state until the session ends.
+func (e *Engine) MCPServer(sessionID string) *mcp.Server {
+	session, server := e.server.Session(sessionID)
+	if session == nil {
+		return nil
+	}
+	return goplsmcp.NewServer(session, server, nil)
 }
