@@ -249,12 +249,12 @@ func claimSharedCheck(ctx context.Context, key file.Hash) (*sharedCore, func(), 
 			done = make(chan struct{})
 			sharing.checking[key] = done
 			sharing.mu.Unlock()
-			return nil, func() {
+			return nil, sync.OnceFunc(func() {
 				sharing.mu.Lock()
 				delete(sharing.checking, key)
 				sharing.mu.Unlock()
 				close(done)
-			}, nil
+			}), nil
 		}
 		sharing.mu.Unlock()
 		select {
