@@ -14,6 +14,7 @@ import (
 	"golang.org/x/tools/gopls/internal/debug"
 	"golang.org/x/tools/gopls/internal/lsprpc"
 	goplsmcp "golang.org/x/tools/gopls/internal/mcp"
+	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/internal/jsonrpc2"
 )
 
@@ -64,7 +65,9 @@ type Engine struct {
 
 // New returns an engine with a new cache.
 func New() *Engine {
-	return &Engine{server: lsprpc.NewStreamServer(cache.New(nil), false, nil)}
+	return &Engine{server: lsprpc.NewStreamServer(cache.New(nil), false, func(o *settings.Options) {
+		o.SynchronousWatchedFiles = true
+	})}
 }
 
 // ServeLSP serves one LSP session over conn. It returns when the

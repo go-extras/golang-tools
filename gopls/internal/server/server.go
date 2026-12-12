@@ -57,7 +57,7 @@ func New(session *cache.Session, client protocol.ClientCloser, options *settings
 		viewsToDiagnose:     make(map[*cache.View]uint64),
 	}
 	s.watchedFiles = newWatchedFileDebouncer(s.flushWatchedFiles)
-	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+	if options.SynchronousWatchedFiles || os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
 		s.diskProgressCtx, s.stopDiskProgress = context.WithCancel(context.Background())
 	}
 	return s
