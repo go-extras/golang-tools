@@ -245,7 +245,7 @@ func (i *Invocation) run(ctx context.Context, stdout, stderr io.Writer) error {
 		appendOverlayFlag()
 		goArgs = append(goArgs, i.Args...)
 	}
-	cmd := exec.Command("go", goArgs...)
+	cmd := exec.Command(goBinary(i.Env), goArgs...)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
