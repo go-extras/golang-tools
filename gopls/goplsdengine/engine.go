@@ -37,10 +37,21 @@ func SetSharingRetention(n int) {
 	cache.SetSharingRetention(n)
 }
 
-// Stats counts the type-checking work of the process.
+// DefaultSharingRetentionBytes is the default bound on the Go source size of
+// retained shared packages.
+const DefaultSharingRetentionBytes = cache.DefaultSharingRetentionBytes
+
+// SetSharingRetentionBytes bounds the Go source size of the recently used
+// shared packages that the process keeps alive after no session uses them.
+func SetSharingRetentionBytes(n int64) {
+	cache.SetSharingRetentionBytes(n)
+}
+
+// Stats counts the loading, parsing, type-checking and analysis work of the
+// process, and the shared packages it retains.
 type Stats = cache.SharingStats
 
-// ReadStats returns the process-wide type-checking counters.
+// ReadStats returns the process-wide counters.
 func ReadStats() Stats {
 	return cache.GetSharingStats()
 }

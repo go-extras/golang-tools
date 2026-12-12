@@ -326,6 +326,7 @@ func (b *typeCheckBatch) getImportPackage(ctx context.Context, id PackageID) (pk
 		}
 
 		if data, ok := filecache.GetOrFatal(exportDataKind, ph.key, filecache.Bytes); ok {
+			sharing.exportHits.Add(1)
 			return b.importPackage(ctx, ph.mp, data)
 		}
 		// No cached export data (or hit error): type-check as fast as possible.
@@ -1637,6 +1638,12 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 	ctx, done := event.Start(ctx, "cache.typeCheckBatch.checkPackage", label.Package.Of(string(inputs.id)))
 	defer done()
 	sharing.syntaxChecks.Add(1)
+	for _, fh := range inputs.compiledGoFiles {
+		if o, ok := fh.(*overlay); ok && !o.saved {
+			sharing.overlayChecks.Add(1)
+			break
+		}
+	}
 
 	pkg := &syntaxPackage{
 		id:         inputs.id,

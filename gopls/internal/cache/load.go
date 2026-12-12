@@ -134,6 +134,8 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 		return err
 	}
 	pkgs, err := packages.Load(cfg, query...)
+	sharing.loads.Add(1)
+	sharing.loadedPackages.Add(int64(len(pkgs)))
 
 	// If the context was canceled, return early. Otherwise, we might be
 	// type-checking an incomplete result. Check the context directly,
