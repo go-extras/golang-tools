@@ -1,7 +1,13 @@
 package cache
 
 import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"runtime"
 	"testing"
+	"time"
 
 	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/file"
@@ -22,11 +28,12 @@ func TestSharingRetentionBudget(t *testing.T) {
 
 	SetSharingRetention(10)
 	SetSharingRetentionBytes(100)
+	nonce := rand.Text() // keys of earlier runs may still be registered
 	var pkgs []*syntaxPackage // keep the cores alive while the test inspects them
 	for i := range 3 {
 		pkg := &syntaxPackage{compiledGoFiles: []*parsego.File{{Src: make([]byte, 30)}, {Src: make([]byte, 10)}}}
 		pkgs = append(pkgs, pkg)
-		registerSharedCore(file.Hash{0xfe, byte(i)}, pkg, "file:///work/a")
+		registerSharedCore(file.HashOf([]byte(fmt.Sprintf("%s %d", nonce, i))), pkg, "file:///work/a")
 	}
 	stats := GetSharingStats()
 	if stats.Retained != 2 || stats.RetainedBytes != 80 {
@@ -47,4 +54,65 @@ func TestSharingRetentionBudget(t *testing.T) {
 	if stats := GetSharingStats(); stats.Retained != 0 || stats.RetainedBytes != 0 {
 		t.Fatalf("with a budget below one core: retained %d, %d bytes; want 0, 0", stats.Retained, stats.RetainedBytes)
 	}
+}
+
+func TestClaimSharedCheck(t *testing.T) {
+	key := file.HashOf([]byte(rand.Text())) // keys of earlier runs may still be registered
+	ctx := t.Context()
+
+	core, release, err := claimSharedCheck(ctx, key)
+	if core != nil || release == nil || err != nil {
+		t.Fatalf("first claim = %v, %v, %v; want a claim", core, release != nil, err)
+	}
+
+	// A waiter whose context ends stops waiting; the claim is unaffected.
+	cancelled, cancel := context.WithCancel(ctx)
+	waited := make(chan error, 1)
+	go func() {
+		_, _, err := claimSharedCheck(cancelled, key)
+		waited <- err
+	}()
+	cancel()
+	select {
+	case err := <-waited:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled waiter: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cancelled waiter kept waiting")
+	}
+
+	// When the check fails or is cancelled, the claimant releases without
+	// registering a result, and a waiter checks the package itself.
+	type claim struct {
+		core    *sharedCore
+		release func()
+		err     error
+	}
+	next := make(chan claim, 1)
+	go func() {
+		core, release, err := claimSharedCheck(ctx, key)
+		next <- claim{core, release, err}
+	}()
+	release()
+	release() // a second release has no effect
+	var second claim
+	select {
+	case second = <-next:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a waiter did not take over a released claim")
+	}
+	if second.core != nil || second.release == nil || second.err != nil {
+		t.Fatalf("claim after release = %+v; want a claim", second)
+	}
+
+	// A registered result is returned to later callers without a claim.
+	pkg := &syntaxPackage{}
+	registerSharedCore(key, pkg, "file:///work/a")
+	second.release()
+	got, release3, err := claimSharedCheck(ctx, key)
+	if got != pkg.shared || release3 != nil || err != nil {
+		t.Fatalf("claim after registration = %p, %v, %v; want the registered core", got, release3 != nil, err)
+	}
+	runtime.KeepAlive(pkg)
 }
