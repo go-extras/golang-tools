@@ -483,16 +483,32 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 // file cache.
 // The context is used only for logging; cancellation does not affect the operation.
 func storePackageResults(ctx context.Context, ph *packageHandle, p *Package, enc *objectpath.Encoder) {
-	xrefKind, xrefKey := indexCacheKey(ph, xrefsKind, sharedXrefsKind)
-	methodKind, methodKey := indexCacheKey(ph, methodSetsKind, sharedMethodSetsKind)
-	testKind, testKey := indexCacheKey(ph, testsKind, sharedTestsKind)
+	store := func(kind string, key file.Hash, data []byte) {
+		if err := filecache.Set(kind, key, data); err != nil {
+			event.Error(ctx, fmt.Sprintf("storing %s data for %s", kind, ph.mp.ID), err)
+		}
+	}
 	// Only a successful check is location independent. Even when converting
 	// an error to a diagnostic failed, keep that result checkout-local.
 	diagKind, diagKey := diagnosticsKind, ph.key
-	if ph.shareable && sharing.enabled.Load() && len(p.pkg.parseErrors) == 0 &&
-		len(p.pkg.typeErrors) == 0 && len(p.pkg.diagnostics) == 0 {
+	shared := ph.shareable && sharing.enabled.Load()
+	if shared && len(p.pkg.parseErrors) == 0 && len(p.pkg.typeErrors) == 0 && len(p.pkg.diagnostics) == 0 {
 		diagKind, diagKey = sharedCleanKind, ph.sharedKey
 	}
+
+	// The batch that checked the package publishes all shared results.
+	// Re-encoding the export in every sibling would replace its original
+	// root. Only diagnostics with checkout-specific positions need a write.
+	if core := p.pkg.shared; shared && core != nil && core.pkg != p.pkg {
+		if diagKind == diagnosticsKind {
+			store(diagKind, diagKey, encodeDiagnostics(p.pkg.diagnostics))
+		}
+		return
+	}
+
+	xrefKind, xrefKey := indexCacheKey(ph, xrefsKind, sharedXrefsKind)
+	methodKind, methodKey := indexCacheKey(ph, methodSetsKind, sharedMethodSetsKind)
+	testKind, testKey := indexCacheKey(ph, testsKind, sharedTestsKind)
 	toCache := []struct {
 		kind string
 		key  file.Hash
@@ -509,9 +525,7 @@ func storePackageResults(ctx context.Context, ph *packageHandle, p *Package, enc
 	}
 
 	for _, result := range toCache {
-		if err := filecache.Set(result.kind, result.key, result.data); err != nil {
-			event.Error(ctx, fmt.Sprintf("storing %s data for %s", result.kind, ph.mp.ID), err)
-		}
+		store(result.kind, result.key, result.data)
 	}
 }
 

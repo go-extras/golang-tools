@@ -131,7 +131,7 @@ func TestBindSharedPackageReusesOutboundIndex(t *testing.T) {
 	}
 }
 
-func sharedTestHandle(t *testing.T, root, uri protocol.DocumentURI, id PackageID, name PackageName, source []byte, dep *packageHandle) *packageHandle {
+func sharedTestHandle(t testing.TB, root, uri protocol.DocumentURI, id PackageID, name PackageName, source []byte, dep *packageHandle) *packageHandle {
 	t.Helper()
 	mp := &metadata.Package{
 		ID: id, PkgPath: PackagePath(id), Name: name,
@@ -668,5 +668,91 @@ func TestCanceledImportDoesNotTaintRetry(t *testing.T) {
 	}
 	if err := b.importFailure("client"); err != nil {
 		t.Fatalf("retry retained a canceled import: %v", err)
+	}
+}
+
+// Publish synchronously to inspect the cache in both possible orders.
+func sharedPublicationFixture(t testing.TB, source string) (*Package, *packageHandle, *packageHandle) {
+	t.Helper()
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+	id := PackageID("example.test/publish-" + rand.Text())
+	handle := func() *packageHandle {
+		root := protocol.URIFromPath(t.TempDir())
+		uri := protocol.URIFromPath(filepath.Join(root.Path(), "p.go"))
+		return sharedTestHandle(t, root, uri, id, "p", []byte(source), nil)
+	}
+
+	cache := newParseCache(0)
+	t.Cleanup(cache.stop)
+	batch := newTypeCheckBatch(cache, false)
+	origin, sibling := handle(), handle()
+	pkg, err := batch.checkPackage(t.Context(), batch.fset, origin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerSharedCore(origin.sharedKey, pkg.pkg, origin.shareRoot)
+	return pkg, origin, sibling
+}
+
+func TestBoundPackagePublishesOnlyLocalDiagnostics(t *testing.T) {
+	for _, test := range []struct {
+		name, source string
+		broken       bool
+	}{
+		{"clean", "package p\ntype T int\n", false},
+		{"type error", "package p\ntype T int\nvar _ T = false\n", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pkg, origin, sibling := sharedPublicationFixture(t, test.source)
+			batch := new(typeCheckBatch)
+			bound, err := batch.bindSharedPackage(t.Context(), pkg.pkg.shared, sibling)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish := func() { storePackageResults(t.Context(), sibling, bound, &batch.encoder) }
+			publish()
+			if pkg.pkg._xrefs != nil || pkg.pkg._methodsets != nil || pkg.pkg._tests != nil {
+				t.Error("a binding computed indexes before the original batch")
+			}
+			if _, ok := filecache.GetOrFatal(sharedExportKind, sibling.sharedKey, filecache.Bytes); ok {
+				t.Error("a binding published a duplicate export")
+			}
+			if _, ok := filecache.GetOrFatal(sharedCleanKind, sibling.sharedKey, decodeDiagnostics); ok {
+				t.Error("a binding published the shared clean result")
+			}
+			diags, ok := filecache.GetOrFatal(diagnosticsKind, sibling.key, decodeDiagnostics)
+			if ok != test.broken || test.broken && (len(diags) != 1 || diags[0].URI != sibling.mp.CompiledGoFiles[0]) {
+				t.Fatalf("bound diagnostics = %v, hit %t", diags, ok)
+			}
+			storePackageResults(t.Context(), origin, pkg, &batch.encoder)
+			publish()
+			record, ok := filecache.GetOrFatal(sharedExportKind, sibling.sharedKey, filecache.Bytes)
+			if !ok || !bytes.HasPrefix(record, []byte(origin.shareRoot.Path()+"\x00")) {
+				t.Error("shared export lost its original checkout")
+			}
+			if _, ok := filecache.GetOrFatal(sharedCleanKind, sibling.sharedKey, decodeDiagnostics); ok == test.broken {
+				t.Errorf("wrong clean result after publication: hit %t", ok)
+			}
+		})
+	}
+}
+
+func BenchmarkBindSharedPackagePublication(b *testing.B) {
+	source := []byte("package p\n")
+	for i := range 100 {
+		source = fmt.Appendf(source, "type Item%d struct{ Value int }\nfunc (v Item%d) IsSet() bool { return v.Value != 0 }\n", i, i)
+	}
+	pkg, origin, sibling := sharedPublicationFixture(b, string(source))
+	batch := new(typeCheckBatch)
+	storePackageResults(b.Context(), origin, pkg, &batch.encoder)
+	b.ReportAllocs()
+	for b.Loop() {
+		bound, err := batch.bindSharedPackage(b.Context(), pkg.pkg.shared, sibling)
+		if err != nil {
+			b.Fatal(err)
+		}
+		storePackageResults(b.Context(), sibling, bound, &batch.encoder)
 	}
 }
