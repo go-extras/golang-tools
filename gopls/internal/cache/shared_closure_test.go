@@ -1,0 +1,153 @@
+package cache
+
+import (
+	"crypto/rand"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/filecache"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/settings"
+	"golang.org/x/tools/internal/testenv"
+)
+
+// The edited package and its two importers form one branch. The other
+// branch imports the same base package and should keep using its analysis.
+func TestSharedAnalysisAfterSavedEdits(t *testing.T) {
+	testenv.NeedsTool(t, "go")
+	t.Setenv("GOPACKAGESDRIVER", "off")
+	t.Setenv("GOWORK", "off")
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+	ctx := t.Context()
+
+	// A unique module path makes the first view cold even on repeated runs.
+	module := "example.test/m" + rand.Text()
+	api := func(typ, body string) string {
+		return fmt.Sprintf("package api\nimport %q\nfunc Answer() %s { return base.One%s }\n", module+"/base", typ, body)
+	}
+	files := map[string]string{
+		"go.mod":           "module " + module + "\ngo 1.22\n",
+		"base/base.go":     "package base\nconst One = 1\n",
+		"api/api.go":       api("int", ""),
+		"bridge/bridge.go": fmt.Sprintf("package bridge\nimport %q\nvar Value = api.Answer()\n", module+"/api"),
+		"client/client.go": fmt.Sprintf("package client\nimport %q\nvar Result = bridge.Value\n", module+"/bridge"),
+		"side/side.go":     fmt.Sprintf("package side\nimport %q\nvar Other = base.One\n", module+"/base"),
+	}
+	open := func() (*Session, *View) {
+		t.Helper()
+		root := protocol.URIFromPath(writeFiles(t, files))
+		session := NewSession(ctx, New(nil))
+		t.Cleanup(func() { session.Shutdown(ctx) })
+		opts := settings.DefaultOptions()
+		env, err := FetchGoEnv(ctx, root, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, _, release, err := session.NewView(ctx, &Folder{Dir: root, Name: "workspace", Options: opts, Env: *env})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		return session, view
+	}
+
+	type keys map[PackageID]file.Hash
+	analyze := func(view *View, stage, resultType string, prior keys, changed ...string) keys {
+		t.Helper()
+		snapshot, release, err := view.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		meta, err := snapshot.WorkspaceMetadata(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkgs := make(map[PackageID]*metadata.Package)
+		for _, mp := range meta {
+			pkgs[mp.ID] = mp
+		}
+		if len(pkgs) != 5 {
+			t.Fatalf("%s: got packages %v", stage, slices.Sorted(maps.Keys(pkgs)))
+		}
+		before := GetSharingStats()
+		diags, err := snapshot.Analyze(ctx, pkgs, nil)
+		if err != nil || len(diags) != 0 {
+			t.Fatalf("%s: diagnostics %v, error %v", stage, diags, err)
+		}
+		after := GetSharingStats()
+		runs, hits := after.AnalysisRuns-before.AnalysisRuns, after.AnalysisHits-before.AnalysisHits
+		if runs != int64(len(changed)) || hits != int64(len(pkgs)-len(changed)) {
+			t.Errorf("%s: %d analysis runs and %d hits, want %d runs and %d hits",
+				stage, runs, hits, len(changed), len(pkgs)-len(changed))
+		}
+		current := keys{}
+		for id, mp := range pkgs {
+			snapshot.mu.Lock()
+			key, ok := snapshot.fullAnalysisKeys.Get(id)
+			snapshot.mu.Unlock()
+			if !ok {
+				t.Fatalf("%s: missing analysis key for %s", stage, id)
+			}
+			current[id] = key
+			if (prior[id] != key) != slices.Contains(changed, string(mp.Name)) {
+				t.Errorf("%s: unexpected key transition for %s", stage, id)
+			}
+			// runShared publishes asynchronously. Wait for this exact
+			// result before testing whether another view can reuse it.
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if _, ok := filecache.GetOrFatal("analysis-shared", key, analyzeSummaryCodec.Decode); ok {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: no shared analysis for %s", stage, id)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		// Check the transitive caller too. An analyzer cache hit alone
+		// cannot establish which API its view would expose to an editor.
+		pkgsChecked, err := snapshot.TypeCheck(ctx, PackageID(module+"/client"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj := pkgsChecked[0].Types().Scope().Lookup("Result")
+		if obj == nil || obj.Type().String() != resultType {
+			t.Fatalf("%s: got %v, want Result of type %s", stage, obj, resultType)
+		}
+		return current
+	}
+	_, original := open()
+	baseline := analyze(original, "original", "int", nil, "api", "base", "bridge", "client", "side")
+	session, sibling := open()
+	same := analyze(sibling, "sibling", "int", baseline)
+	path := filepath.Join(sibling.folder.Dir.Path(), "api", "api.go")
+	save := func(source string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.DidModifyFiles(ctx, []file.Modification{{
+			URI: protocol.URIFromPath(path), Action: file.Change, OnDisk: true,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(api("int", " + 1"))
+	body := analyze(sibling, "body", "int", same, "api", "bridge", "client")
+	save(api("uint64", ""))
+	analyze(sibling, "API", "uint64", body, "api", "bridge", "client")
+	analyze(original, "unchanged sibling", "int", baseline)
+	save(files["api/api.go"])
+	analyze(sibling, "restored", "int", baseline)
+}
