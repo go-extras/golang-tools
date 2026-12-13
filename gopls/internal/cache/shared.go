@@ -209,13 +209,14 @@ func GetSharingStats() SharingStats {
 // A sharedCore is a type-checked package that other sessions may bind. It
 // lives as long as some package value refers to it.
 type sharedCore struct {
-	pkg  *syntaxPackage
-	root protocol.DocumentURI // the folder that pkg's file names belong to
-	size int64                // the size of pkg's compiled Go files
+	complete *atomic.Bool // all users of the source type-checking batch have released it
+	pkg      *syntaxPackage
+	root     protocol.DocumentURI // the folder that pkg's file names belong to
+	size     int64                // the size of pkg's compiled Go files
 }
 
-func registerSharedCore(key file.Hash, pkg *syntaxPackage, root protocol.DocumentURI) {
-	core := &sharedCore{pkg: pkg, root: root}
+func registerSharedCore(key file.Hash, pkg *syntaxPackage, root protocol.DocumentURI, complete *atomic.Bool) {
+	core := &sharedCore{pkg: pkg, root: root, complete: complete}
 	for _, pgf := range pkg.compiledGoFiles {
 		core.size += int64(len(pgf.Src))
 	}
@@ -346,14 +347,32 @@ func sharedPackageKey(local file.Hash, deps map[PackageID]*handleNode) file.Hash
 	return hash
 }
 
-// bindSharedPackage presents core under ph's folder without type checking.
-func (b *typeCheckBatch) bindSharedPackage(ctx context.Context, core *sharedCore, ph *packageHandle) (*Package, error) {
-	src := core.pkg
-	fromURI, toURI := string(core.root), string(ph.shareRoot)
-	fromPath, toPath := core.root.Path(), ph.shareRoot.Path()
+// A type-checking batch uses one position space for many syntax packages.
+// Package IDs alone cannot identify it: reused imports may have cloned sets.
+type positionKey struct {
+	source   *token.FileSet
+	from, to protocol.DocumentURI
+}
+
+func (b *typeCheckBatch) bindPositions(core *sharedCore, to protocol.DocumentURI) *token.FileSet {
+	key := positionKey{core.pkg.fset, core.root, to}
+	build := func() *token.FileSet { return relocatePositions(key.source, key.from, key.to) }
+	// A concurrent check can still add files to its set, even below Base().
+	// Give each binding its own snapshot until the last source user leaves.
+	if core.complete == nil || !core.complete.Load() {
+		return build()
+	}
+	// Limit reuse to this destination batch. Concurrent bindings share the
+	// finished set, but keep their own AST views and diagnostics.
+	once, _ := b.relocated.LoadOrStore(key, sync.OnceValue(build))
+	return once.(func() *token.FileSet)()
+}
+
+func relocatePositions(src *token.FileSet, from, to protocol.DocumentURI) *token.FileSet {
+	fromPath, toPath := from.Path(), to.Path()
 	fset := token.NewFileSet()
 	var unchanged []*token.File
-	src.fset.Iterate(func(f *token.File) bool {
+	src.Iterate(func(f *token.File) bool {
 		name := relocateFileName(f.Name(), fromPath, toPath)
 		if name == f.Name() {
 			unchanged = append(unchanged, f)
@@ -367,6 +386,14 @@ func (b *typeCheckBatch) bindSharedPackage(ctx context.Context, core *sharedCore
 	// dependency files after AddFile so their bases don't constrain the twins.
 	// Reusing these files also preserves their line directives.
 	fset.AddExistingFiles(unchanged...)
+	return fset
+}
+
+// bindSharedPackage presents core under ph's folder without type checking.
+func (b *typeCheckBatch) bindSharedPackage(ctx context.Context, core *sharedCore, ph *packageHandle) (*Package, error) {
+	src := core.pkg
+	fromURI, toURI := string(core.root), string(ph.shareRoot)
+	fset := b.bindPositions(core, ph.shareRoot)
 
 	inputs := map[protocol.DocumentURI]bool{}
 	for _, fh := range ph.localInputs.compiledGoFiles {

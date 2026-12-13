@@ -426,7 +426,7 @@ func TestSharingRetentionBudget(t *testing.T) {
 	for i := range 3 {
 		pkg := &syntaxPackage{compiledGoFiles: []*parsego.File{{Src: make([]byte, 30)}, {Src: make([]byte, 10)}}}
 		pkgs = append(pkgs, pkg)
-		registerSharedCore(file.HashOf([]byte(fmt.Sprintf("%s %d", nonce, i))), pkg, "file:///work/a")
+		registerSharedCore(file.HashOf([]byte(fmt.Sprintf("%s %d", nonce, i))), pkg, "file:///work/a", nil)
 	}
 	stats := GetSharingStats()
 	if stats.Retained != 2 || stats.RetainedBytes != 80 {
@@ -443,7 +443,7 @@ func TestSharingRetentionBudget(t *testing.T) {
 	// uses it. Neither registration nor lookup should evict unrelated cores.
 	largeKey := file.HashOf([]byte(nonce + " large"))
 	large := &syntaxPackage{compiledGoFiles: []*parsego.File{{Src: make([]byte, 101)}}}
-	registerSharedCore(largeKey, large, "file:///work/a")
+	registerSharedCore(largeKey, large, "file:///work/a", nil)
 	if stats := GetSharingStats(); stats.Retained != 2 || stats.RetainedBytes != 80 {
 		t.Fatalf("registering an oversized core left %d retained cores and %d bytes; want 2 and 80", stats.Retained, stats.RetainedBytes)
 	}
@@ -465,7 +465,7 @@ func TestSharingRetentionBudget(t *testing.T) {
 	}
 
 	empty := &syntaxPackage{}
-	registerSharedCore(file.HashOf([]byte(nonce+" empty")), empty, "file:///work/a")
+	registerSharedCore(file.HashOf([]byte(nonce+" empty")), empty, "file:///work/a", nil)
 	if stats := GetSharingStats(); stats.Retained != 1 || stats.RetainedBytes != 0 {
 		t.Fatalf("retaining a zero-byte core left %d retained cores and %d bytes; want 1 and 0", stats.Retained, stats.RetainedBytes)
 	}
@@ -527,7 +527,7 @@ func TestClaimSharedCheck(t *testing.T) {
 
 	// A registered result is returned to later callers without a claim.
 	pkg := &syntaxPackage{}
-	registerSharedCore(key, pkg, "file:///work/a")
+	registerSharedCore(key, pkg, "file:///work/a", nil)
 	second.release()
 	got, release3, err := claimSharedCheck(ctx, key)
 	if got != pkg.shared || release3 != nil || err != nil {
@@ -692,7 +692,7 @@ func sharedPublicationFixture(t testing.TB, source string) (*Package, *packageHa
 	if err != nil {
 		t.Fatal(err)
 	}
-	registerSharedCore(origin.sharedKey, pkg.pkg, origin.shareRoot)
+	registerSharedCore(origin.sharedKey, pkg.pkg, origin.shareRoot, nil)
 	return pkg, origin, sibling
 }
 

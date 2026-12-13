@@ -72,6 +72,11 @@ type typeCheckBatch struct {
 	// enough to supply a partial package to this request.
 	importFailures sync.Map // PackageID -> error
 
+	// Shared cores outlive this batch. Publish completion through a separate
+	// flag so they don't keep the batch or its package handles alive.
+	complete  *atomic.Bool
+	relocated sync.Map // positionKey -> func() *token.FileSet
+
 	parseCache       *parseCache
 	fset             *token.FileSet                          // describes all parsed or imported files
 	cpulimit         chan unit                               // concurrency limiter for CPU-bound operations
@@ -255,6 +260,7 @@ func (s *Snapshot) acquireTypeChecking() (*typeCheckBatch, func()) {
 		assert(s.batchRef > 0, "miscounted type checking 2")
 		s.batchRef--
 		if s.batchRef == 0 {
+			s.batch.complete.Store(true)
 			s.batch = nil
 		}
 	}
@@ -267,6 +273,7 @@ func (s *Snapshot) acquireTypeChecking() (*typeCheckBatch, func()) {
 func newTypeCheckBatch(parseCache *parseCache, gopackagesdriver bool) *typeCheckBatch {
 	return &typeCheckBatch{
 		_handles:         make(map[PackageID]*packageHandle),
+		complete:         new(atomic.Bool),
 		parseCache:       parseCache,
 		fset:             fileSetWithBase(reservedForParsing),
 		cpulimit:         make(chan unit, runtime.GOMAXPROCS(0)),
@@ -470,7 +477,7 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 			return p, nil // leave the partial result in this batch
 		}
 		if share {
-			registerSharedCore(ph.sharedKey, p.pkg, ph.shareRoot)
+			registerSharedCore(ph.sharedKey, p.pkg, ph.shareRoot, b.complete)
 		}
 
 		// Update caches.
