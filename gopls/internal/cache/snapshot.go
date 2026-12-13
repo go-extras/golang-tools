@@ -561,15 +561,16 @@ func (s *Snapshot) Overlays() []*overlay {
 // Package data kinds, identifying various package data that may be stored in
 // the file cache.
 const (
-	xrefsKind       = "xrefs"
-	sharedXrefsKind = "shared-xrefs-v1"
-	methodSetsKind  = "methodsets"
-	testsKind       = "tests"
-	exportDataKind  = "export"
-	diagnosticsKind = "diagnostics"
-	sharedCleanKind = "shared-clean-v1"
-	typerefsKind    = "typerefs"
-	symbolsKind     = "symbols"
+	xrefsKind            = "xrefs"
+	sharedXrefsKind      = "shared-xrefs-v1"
+	methodSetsKind       = "methodsets"
+	sharedMethodSetsKind = "shared-methodsets-v1"
+	testsKind            = "tests"
+	exportDataKind       = "export"
+	diagnosticsKind      = "diagnostics"
+	sharedCleanKind      = "shared-clean-v1"
+	typerefsKind         = "typerefs"
+	symbolsKind          = "symbols"
 )
 
 // PackageDiagnostics returns diagnostics for files contained in specified
@@ -613,13 +614,13 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 	return perFile, s.forEachPackage(ctx, ids, pre, post)
 }
 
-// xrefsCacheKey uses the location-independent package identity when Lookup
-// can resolve the encoded file indexes against an equivalent local file order.
-func xrefsCacheKey(ph *packageHandle) (string, file.Hash) {
+// indexCacheKey selects a shared key only for indexes whose positions use
+// compiled file numbers. The shared key covers their order and content.
+func indexCacheKey(ph *packageHandle, local, shared string) (string, file.Hash) {
 	if ph.shareable && sharing.enabled.Load() {
-		return sharedXrefsKind, ph.sharedKey
+		return shared, ph.sharedKey
 	}
-	return xrefsKind, ph.key
+	return local, ph.key
 }
 
 // References returns cross-reference indexes for the specified packages.
@@ -634,7 +635,7 @@ func (s *Snapshot) References(ctx context.Context, ids ...PackageID) ([]xrefInde
 
 	indexes := make([]xrefIndex, len(ids))
 	pre := func(i int, ph *packageHandle) bool {
-		kind, key := xrefsCacheKey(ph)
+		kind, key := indexCacheKey(ph, xrefsKind, sharedXrefsKind)
 		if idx, ok := filecache.GetOrFatal(kind, key, xrefs.Decode); ok {
 			indexes[i] = xrefIndex{mp: ph.mp, idx: idx}
 			return false
@@ -669,17 +670,15 @@ func (s *Snapshot) MethodSets(ctx context.Context, ids ...PackageID) ([]*methods
 
 	indexes := make([]*methodsets.Index, len(ids))
 	pre := func(i int, ph *packageHandle) bool {
-		pkgPath := ph.mp.PkgPath // capture for decode closure
-		if idx, ok := filecache.GetOrFatal(methodSetsKind, ph.key, func(data []byte) *methodsets.Index {
-			return methodsets.Decode(pkgPath, data)
-		}); ok {
-			indexes[i] = idx
+		kind, key := indexCacheKey(ph, methodSetsKind, sharedMethodSetsKind)
+		if data, ok := filecache.GetOrFatal(kind, key, methodsets.Decode); ok {
+			indexes[i] = data.Bind(ph.mp)
 			return false
 		}
 		return true
 	}
 	post := func(i int, pkg *Package) {
-		indexes[i] = pkg.pkg.methodsets(&enc)
+		indexes[i] = pkg.pkg.methodsets(&enc).Bind(pkg.metadata)
 	}
 	return indexes, s.forEachPackage(ctx, ids, pre, post)
 }

@@ -65,7 +65,7 @@ type syntaxPackage struct {
 	_xrefs    *xrefs.Index // only used by the xrefs method
 
 	methodsetsOnce sync.Once
-	_methodsets    *methodsets.Index // only used by the methodsets method
+	_methodsets    *methodsets.Data // only used by the methodsets method
 
 	testsOnce sync.Once
 	_tests    *testfuncs.Index // only used by the tests method
@@ -87,9 +87,12 @@ func (p *syntaxPackage) xrefs(enc *objectpath.Encoder) *xrefs.Index {
 	return p._xrefs
 }
 
-func (p *syntaxPackage) methodsets(enc *objectpath.Encoder) *methodsets.Index {
+func (p *syntaxPackage) methodsets(enc *objectpath.Encoder) *methodsets.Data {
+	if p.shared != nil && p != p.shared.pkg {
+		return p.shared.pkg.methodsets(enc)
+	}
 	p.methodsetsOnce.Do(func() {
-		p._methodsets = methodsets.NewIndex(enc, p.fset, p.types)
+		p._methodsets = methodsets.NewData(enc, p.fset, p.types, p.compiledGoFiles)
 	})
 	return p._methodsets
 }
