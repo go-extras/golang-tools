@@ -565,7 +565,8 @@ const (
 	sharedXrefsKind      = "shared-xrefs-v1"
 	methodSetsKind       = "methodsets"
 	sharedMethodSetsKind = "shared-methodsets-v1"
-	testsKind            = "tests"
+	testsKind            = "tests-v2"
+	sharedTestsKind      = "shared-tests-v1"
 	exportDataKind       = "export"
 	diagnosticsKind      = "diagnostics"
 	sharedCleanKind      = "shared-clean-v1"
@@ -694,14 +695,15 @@ func (s *Snapshot) Tests(ctx context.Context, ids ...PackageID) ([]*testfuncs.In
 
 	indexes := make([]*testfuncs.Index, len(ids))
 	pre := func(i int, ph *packageHandle) bool {
-		if idx, ok := filecache.GetOrFatal(testsKind, ph.key, testfuncs.Decode); ok {
-			indexes[i] = idx
+		kind, key := indexCacheKey(ph, testsKind, sharedTestsKind)
+		if data, ok := filecache.GetOrFatal(kind, key, testfuncs.Decode); ok {
+			indexes[i] = data.Bind(ph.mp)
 			return false
 		}
 		return true
 	}
 	post := func(i int, pkg *Package) {
-		indexes[i] = pkg.pkg.tests()
+		indexes[i] = pkg.pkg.tests().Bind(pkg.metadata)
 	}
 	return indexes, s.forEachPackage(ctx, ids, pre, post)
 }

@@ -68,7 +68,7 @@ type syntaxPackage struct {
 	_methodsets    *methodsets.Data // only used by the methodsets method
 
 	testsOnce sync.Once
-	_tests    *testfuncs.Index // only used by the tests method
+	_tests    *testfuncs.Data // only used by the tests method
 
 	// shared is the shared result that this package was checked into or
 	// bound from, if any. It keeps that result alive for other sessions.
@@ -97,9 +97,12 @@ func (p *syntaxPackage) methodsets(enc *objectpath.Encoder) *methodsets.Data {
 	return p._methodsets
 }
 
-func (p *syntaxPackage) tests() *testfuncs.Index {
+func (p *syntaxPackage) tests() *testfuncs.Data {
+	if p.shared != nil && p != p.shared.pkg {
+		return p.shared.pkg.tests()
+	}
 	p.testsOnce.Do(func() {
-		p._tests = testfuncs.NewIndex(p.compiledGoFiles, p.typesInfo)
+		p._tests = testfuncs.NewData(p.compiledGoFiles, p.typesInfo)
 	})
 	return p._tests
 }

@@ -485,6 +485,7 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 func storePackageResults(ctx context.Context, ph *packageHandle, p *Package, enc *objectpath.Encoder) {
 	xrefKind, xrefKey := indexCacheKey(ph, xrefsKind, sharedXrefsKind)
 	methodKind, methodKey := indexCacheKey(ph, methodSetsKind, sharedMethodSetsKind)
+	testKind, testKey := indexCacheKey(ph, testsKind, sharedTestsKind)
 	// Only a successful check is location independent. Even when converting
 	// an error to a diagnostic failed, keep that result checkout-local.
 	diagKind, diagKey := diagnosticsKind, ph.key
@@ -499,7 +500,7 @@ func storePackageResults(ctx context.Context, ph *packageHandle, p *Package, enc
 	}{
 		{xrefKind, xrefKey, p.pkg.xrefs(enc).Encode()},
 		{methodKind, methodKey, p.pkg.methodsets(enc).Encode()},
-		{testsKind, ph.key, p.pkg.tests().Encode()},
+		{testKind, testKey, p.pkg.tests().Encode()},
 		{diagKind, diagKey, encodeDiagnostics(p.pkg.diagnostics)},
 	}
 
