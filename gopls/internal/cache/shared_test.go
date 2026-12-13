@@ -650,3 +650,23 @@ func TestSharedKeyKeepsLineDirectivesLocal(t *testing.T) {
 		}
 	}
 }
+
+// A canceled import future hands its computation to a live caller. The
+// cancellation must not veto an otherwise complete result in that batch.
+func TestCanceledImportDoesNotTaintRetry(t *testing.T) {
+	b := newTypeCheckBatch(nil, false)
+	b.addHandles(map[PackageID]*packageHandle{
+		"unsafe": {mp: &metadata.Package{ID: "unsafe", PkgPath: "unsafe", Name: "unsafe"}, state: validKey},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := b.importFor(ctx, "client", "unsafe"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled import: %v", err)
+	}
+	if pkg, err := b.importFor(t.Context(), "client", "unsafe"); err != nil || pkg != types.Unsafe {
+		t.Fatalf("retry: %v, %v", pkg, err)
+	}
+	if err := b.importFailure("client"); err != nil {
+		t.Fatalf("retry retained a canceled import: %v", err)
+	}
+}

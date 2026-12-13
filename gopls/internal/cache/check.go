@@ -318,7 +318,11 @@ func (b *typeCheckBatch) importFailure(id PackageID) error {
 func (b *typeCheckBatch) importFor(ctx context.Context, parent, id PackageID) (*types.Package, error) {
 	pkg, err := b.getImportPackage(ctx, id)
 	if err != nil {
-		b.importFailures.Store(parent, err)
+		// The future hands a canceled computation to a live caller.
+		// That caller may still produce a complete result in this batch.
+		if ctx.Err() == nil {
+			b.importFailures.Store(parent, err)
+		}
 	} else if failure := b.importFailure(id); failure != nil {
 		b.importFailures.Store(parent, failure)
 	}
