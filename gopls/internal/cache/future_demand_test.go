@@ -15,6 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/filecache"
 	"golang.org/x/tools/gopls/internal/protocol"
 )
 
@@ -32,6 +35,19 @@ func (s *demandSizes) Sizeof(t types.Type) int64 {
 }
 
 func TestAnalysisDemandDuringTypeCheck(t *testing.T) {
+	testAnalysisDemand(t, "type check")
+}
+
+func TestAnalysisDemandDuringAnalyzer(t *testing.T) {
+	testAnalysisDemand(t, "analyzer")
+}
+
+func TestAnalysisDemandAfterAnalyzer(t *testing.T) {
+	testAnalysisDemand(t, "after analysis")
+}
+
+func testAnalysisDemand(t *testing.T, join string) {
+	t.Helper()
 	previous := sharing.enabled.Load()
 	SetSharing(true)
 	t.Cleanup(func() { SetSharing(previous) })
@@ -53,6 +69,17 @@ func TestAnalysisDemandDuringTypeCheck(t *testing.T) {
 		return &analysisNode{ph: ph, batch: batch, preds: []*analysisNode{{}}}
 	}
 	first, next := node(), node()
+	var hook func()
+	if join != "type check" {
+		a := &analysis.Analyzer{Name: "handoff", Run: func(*analysis.Pass) (any, error) {
+			hook()
+			return nil, nil
+		}}
+		for _, n := range []*analysisNode{first, next} {
+			n.analyzers = []*analysis.Analyzer{a}
+			n.stableNames = map[*analysis.Analyzer]string{a: a.Name}
+		}
+	}
 	key := first.cacheKey()
 	if next.cacheKey() != key {
 		t.Fatal("different keys for the same dependency")
@@ -61,9 +88,16 @@ func TestAnalysisDemandDuringTypeCheck(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	var ran bool
-	first.ph.localInputs.sizes = &demandSizes{Sizes: first.ph.localInputs.sizes, hook: func() {
+	hook = func() {
+		if ran {
+			t.Error("ran the same analyzer twice")
+			return
+		}
 		ran = true
 		cancel()
+		if join == "after analysis" {
+			return // the next edit hasn't reached this dependency yet
+		}
 		wg.Go(func() {
 			summary, err := next.runCached(t.Context(), key)
 			if err != nil || summary == nil || !summary.Compiles {
@@ -81,7 +115,10 @@ func TestAnalysisDemandDuringTypeCheck(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 		t.Error("second client never joined the pending analysis")
-	}}
+	}
+	if join == "type check" {
+		first.ph.localInputs.sizes = &demandSizes{Sizes: first.ph.localInputs.sizes, hook: hook}
+	}
 	next.ph.localInputs.sizes = &demandSizes{Sizes: next.ph.localInputs.sizes, hook: func() {
 		t.Error("type-checked the same dependency twice")
 	}}
@@ -89,6 +126,60 @@ func TestAnalysisDemandDuringTypeCheck(t *testing.T) {
 	wg.Wait()
 	if !ran || got != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("first client: ran=%v summary=%v err=%v", ran, got, err)
+	}
+	if join == "after analysis" {
+		// The file cache write is asynchronous.
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if _, ok := filecache.GetOrFatal("analysis", key, analyzeSummaryCodec.Decode); ok {
+				s, err := next.runCached(t.Context(), key)
+				if err != nil || s == nil || !s.Compiles || s.Actions["handoff"] == nil || s.Actions["handoff"].Err != "" {
+					t.Errorf("next edit received an incomplete analysis: %+v, %v", s, err)
+				}
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("discarded completed dependency analysis")
+	}
+}
+
+type demandRead struct{ cancel context.CancelFunc }
+
+func (s demandRead) ReadFile(ctx context.Context, _ protocol.DocumentURI) (file.Handle, error) {
+	s.cancel()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return nil, errors.New("snapshot read outlived its last waiter")
+	}
+}
+
+func TestAnalysisDemandDuringRead(t *testing.T) {
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+	root := protocol.URIFromPath(t.TempDir())
+	uri := protocol.URIFromPath(filepath.Join(root.Path(), "p.go"))
+	id := PackageID("example.test/read-" + rand.Text())
+	ph := sharedTestHandle(t, root, uri, id, "p", []byte("package p"), nil)
+	ph.shareable = false
+	cache := newParseCache(0)
+	t.Cleanup(cache.stop)
+	batch := newTypeCheckBatch(cache, false)
+	batch.addHandles(map[PackageID]*packageHandle{id: ph})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var readErr error
+	a := &analysis.Analyzer{Name: "read", Run: func(pass *analysis.Pass) (any, error) {
+		_, readErr = pass.ReadFile(uri.Path())
+		return nil, readErr
+	}}
+	n := &analysisNode{ph: ph, batch: batch, preds: []*analysisNode{{}}, fsource: demandRead{cancel},
+		analyzers: []*analysis.Analyzer{a}, stableNames: map[*analysis.Analyzer]string{a: a.Name}}
+	got, err := n.runCached(ctx, n.cacheKey())
+	if !errors.Is(readErr, context.Canceled) || !errors.Is(err, context.Canceled) || got != nil {
+		t.Errorf("read=%v, analysis=%v, summary=%v", readErr, err, got)
 	}
 }
 

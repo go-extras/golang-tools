@@ -171,6 +171,9 @@ func trimRecentLocked() {
 // sessions for the whole process.
 func SetSharing(enabled bool) { sharing.enabled.Store(enabled) }
 
+// SharingEnabled reports whether sessions can join shared package analysis.
+func SharingEnabled() bool { return sharing.enabled.Load() }
+
 // GetSharingStats returns the process-wide counters.
 func GetSharingStats() SharingStats {
 	sharing.mu.Lock()

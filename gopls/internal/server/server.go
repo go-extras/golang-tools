@@ -41,7 +41,6 @@ import (
 // New creates an LSP server and binds it to handle incoming client
 // messages on the supplied stream.
 func New(session *cache.Session, client protocol.ClientCloser, options *settings.Options) protocol.Server {
-	const concurrentAnalyses = 1
 	// If this assignment fails to compile after a protocol
 	// upgrade, it means that one or more new methods need new
 	// stub declarations in unimplemented.go.
@@ -51,7 +50,7 @@ func New(session *cache.Session, client protocol.ClientCloser, options *settings
 		changedFiles:        make(set.Set[protocol.DocumentURI]),
 		session:             session,
 		client:              client,
-		diagnosticsSema:     make(chan unit, concurrentAnalyses),
+		diagnosticsGate:     newDiagnosticsGate(cache.SharingEnabled()),
 		progress:            progress.NewTracker(client),
 		options:             options,
 		viewsToDiagnose:     make(map[*cache.View]uint64),
@@ -132,9 +131,7 @@ type server struct {
 	diagnosticsMu sync.Mutex // guards map and its values
 	diagnostics   map[protocol.DocumentURI]*fileDiagnostics
 
-	// diagnosticsSema limits the concurrency of diagnostics runs, which can be
-	// expensive.
-	diagnosticsSema chan unit
+	diagnosticsGate diagnosticsGate
 
 	progress *progress.Tracker
 

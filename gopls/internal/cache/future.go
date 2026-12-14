@@ -184,19 +184,19 @@ func (c *futureCache[K, V]) getWithDemand(ctx context.Context, k K, track bool, 
 
 type futureWorkKey struct{}
 
-// A futureWork delays cancellation only inside a synchronous call that
-// cannot observe it. A matching request may join before that call returns.
+// A futureWork delays cancellation during synchronous CPU work that
+// cannot observe it. A matching request may join before that work returns.
 type futureWork struct {
-	mu       *sync.Mutex
-	owner    context.Context
-	refs     *int // includes the owner
-	cancel   context.CancelFunc
-	checking bool // guarded by mu
+	mu        *sync.Mutex
+	owner     context.Context
+	refs      *int // includes the owner
+	cancel    context.CancelFunc
+	computing bool // guarded by mu
 }
 
 // Caller holds w.mu.
 func (w *futureWork) cancelIfIdle() {
-	if !w.checking && *w.refs == 1 && w.owner.Err() != nil {
+	if !w.computing && *w.refs == 1 && w.owner.Err() != nil {
 		w.cancel()
 	}
 }
@@ -209,15 +209,26 @@ func checkWhileNeeded(ctx context.Context, check func()) {
 		check()
 		return
 	}
-	w.mu.Lock()
-	w.cancelIfIdle()
-	w.checking = true
-	w.mu.Unlock()
+	w.beginComputation()
 	if ctx.Err() == nil {
 		check()
 	}
+	w.resumeCancellation()
+}
+
+// beginComputation defers cancellation until resumeCancellation or the
+// future returns. Callers must check ctx.Err before starting the work
+// and resume normal cancellation before any blocking I/O.
+func (w *futureWork) beginComputation() {
 	w.mu.Lock()
-	w.checking = false
+	w.cancelIfIdle()
+	w.computing = true
+	w.mu.Unlock()
+}
+
+func (w *futureWork) resumeCancellation() {
+	w.mu.Lock()
+	w.computing = false
 	w.cancelIfIdle()
 	w.mu.Unlock()
 }

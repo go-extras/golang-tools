@@ -673,9 +673,18 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 		roots = append(roots, mkAction(a))
 	}
 
-	// Execute the graph in parallel.
+	// Analyzer.Run has no context. Once these calls start, the entire
+	// graph runs to completion. Keep the finished dependency summary even
+	// if the next edit reaches this node only after the last call returns.
+	// The first snapshot read restores cancellation for the entire graph.
+	// The canceled caller still gets its own error from getWithDemand.
+	if w, _ := ctx.Value(futureWorkKey{}).(*futureWork); w != nil {
+		w.beginComputation()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	execActions(ctx, roots)
-	// Inv: each root's summary is set (whether success or error).
 
 	// Don't return (or cache) the result in case of cancellation.
 	if err := ctx.Err(); err != nil {
@@ -1034,6 +1043,12 @@ func (act *action) exec(ctx context.Context) (any, *actionSummary, error) {
 		// system like used in Bazel for C++ headers. Neither entices.
 		if err := driverutil.CheckReadable(pass, filename); err != nil {
 			return nil, err
+		}
+		if w, _ := ctx.Value(futureWorkKey{}).(*futureWork); w != nil {
+			w.resumeCancellation()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		h, err := act.fsource.ReadFile(ctx, protocol.URIFromPath(filename))
 		if err != nil {

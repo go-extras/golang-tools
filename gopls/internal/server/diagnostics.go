@@ -342,14 +342,11 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMa
 	// job to de-dup and limit resource consumption? In any case this
 	// function spends most its time waiting for awaitLoaded, at
 	// least initially.
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case s.diagnosticsSema <- struct{}{}:
+	run, err := s.diagnosticsGate.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
-	defer func() {
-		<-s.diagnosticsSema
-	}()
+	defer run.finish()
 
 	var (
 		diagnosticsMu sync.Mutex
@@ -558,7 +555,12 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMa
 		}
 	})
 
-	wg.Wait()
+	// All status updates are complete. A newer snapshot can now join
+	// dependency checks if this one is canceled inside the type checker.
+	run.wait(ctx, wg.Wait)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Merge analysis diagnostics with package diagnostics, and store the
 	// resulting analysis diagnostics.
