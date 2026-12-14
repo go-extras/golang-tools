@@ -5,11 +5,78 @@ import (
 	"context"
 	"errors"
 	"go/token"
+	"runtime"
+	"sync/atomic"
 	"testing"
 
+	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/protocol"
 )
+
+type symbolFileCounter struct {
+	file.Handle
+	reads atomic.Int64
+}
+
+func (h *symbolFileCounter) Identity() file.Identity {
+	h.reads.Add(1)
+	return h.Handle.Identity()
+}
+
+func TestSharedSymbolsSnapshot(t *testing.T) {
+	defer SetSharing(SharingEnabled())
+	SetSharing(true)
+	cache := newParseCache(0)
+	defer cache.stop()
+	const uri = protocol.DocumentURI("file:///p.go")
+	pkg := &metadata.Package{ID: "p", PkgPath: "p", GoFiles: []protocol.DocumentURI{uri}}
+	metadataFor := func(mp *metadata.Package) *metadata.Graph {
+		return &metadata.Graph{Packages: map[PackageID]*metadata.Package{mp.ID: mp}}
+	}
+	snapshot := func(fh file.Handle) *Snapshot {
+		files := newFileMap()
+		t.Cleanup(files.destroy)
+		files.set(uri, fh)
+		return &Snapshot{view: &View{parseCache: cache}, meta: metadataFor(pkg), files: files}
+	}
+	saved := &symbolFileCounter{Handle: makeFakeFileHandle(uri, []byte("package p; var Saved int"))}
+	s := snapshot(saved)
+	first, err := s.Symbols(t.Context(), pkg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := saved.reads.Load()
+	again, err := s.Symbols(t.Context(), pkg.ID)
+	if err != nil || before == 0 || saved.reads.Load() != before || again[0] != first[0] {
+		t.Fatalf("repeated search recomputed a live symbol table: %d -> %d reads, err %v", before, saved.reads.Load(), err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, err := s.Symbols(canceled, pkg.ID); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled search returned %v, %v", got, err)
+	}
+
+	// An edit can produce a new snapshot with the very same metadata.
+	edit := []byte("package p; var Typing int")
+	next := snapshot(&overlay{uri: uri, content: edit, hash: file.HashOf(edit)})
+	got, err := next.Symbols(t.Context(), pkg.ID)
+	if err != nil || got[0].Symbols[0][0].Name != "Typing" || first[0].Symbols[0][0].Name != "Saved" {
+		t.Fatalf("cross-snapshot symbols: %v, %v", got, err)
+	}
+
+	// Within one snapshot, a metadata load can change the set of files.
+	other := protocol.DocumentURI("file:///q.go")
+	s.files.set(other, makeFakeFileHandle(other, []byte("package p; var Extra int")))
+	s.meta = metadataFor(&metadata.Package{ID: pkg.ID, PkgPath: "p", GoFiles: []protocol.DocumentURI{other}})
+	got, err = s.Symbols(t.Context(), pkg.ID)
+	if err != nil || got[0].Files[0] != other || got[0].Symbols[0][0].Name != "Extra" {
+		t.Fatalf("wrong symbols after metadata change: %v, %v", got, err)
+	}
+	runtime.KeepAlive(first)
+}
 
 func TestSharedSymbolsReuseCleanDiskSyntax(t *testing.T) {
 	skipIfNoParseCache(t)

@@ -11,6 +11,7 @@ import (
 	"go/parser"
 	"go/token"
 	"runtime"
+	"weak"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -24,18 +25,37 @@ import (
 	"golang.org/x/tools/internal/event"
 )
 
-// Symbols extracts and returns symbol information for every file contained in
-// a loaded package. It awaits snapshot loading.
-//
-// If workspaceOnly is set, this only includes symbols from files in a
-// workspace package. Otherwise, it returns symbols from all loaded packages.
-func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Package, error) {
-	meta := s.MetadataGraph()
+// The snapshot fixes the contents of every file. The immutable metadata
+// fixes which files belong to a package. Borrow a live result without
+// extending its lifetime beyond the file cache and active queries.
+type snapshotSymbols map[*metadata.Package]weak.Pointer[symbols.Package]
 
+// Symbols returns the read-only symbol tables of the requested packages in order.
+func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Package, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	shared := SharingEnabled()
 	res := make([]*symbols.Package, len(ids))
+	s.mu.Lock()
+	meta := s.meta
+	if shared && s.symbols != nil {
+		for i, id := range ids {
+			res[i] = s.symbols[meta.Packages[id]].Value()
+		}
+	}
+	s.mu.Unlock()
+
+	var missing []int
 	var g errgroup.Group
 	g.SetLimit(runtime.GOMAXPROCS(-1)) // symbolizing is cpu bound
 	for i, id := range ids {
+		if res[i] != nil {
+			continue
+		}
+		if shared {
+			missing = append(missing, i)
+		}
 		g.Go(func() error {
 			mp := meta.Packages[id]
 			if mp == nil {
@@ -70,7 +90,23 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 		})
 	}
 
-	return res, g.Wait()
+	if err := g.Wait(); err != nil {
+		return res, err
+	}
+	if len(missing) > 0 {
+		s.mu.Lock()
+		if s.symbols == nil {
+			s.symbols = make(snapshotSymbols, len(missing))
+		}
+		for _, i := range missing {
+			mp := meta.Packages[ids[i]]
+			if s.meta.Packages[ids[i]] == mp {
+				s.symbols[mp] = weak.Make(res[i])
+			}
+		}
+		s.mu.Unlock()
+	}
+	return res, nil
 }
 
 // symbolPackage extracts declarations in source order. The package index

@@ -127,6 +127,10 @@ type Snapshot struct {
 	// It may invalidated when a file's content changes.
 	files *fileMap
 
+	// Do not clone this map. The next snapshot may use the same metadata
+	// for different file contents, including unsaved edits.
+	symbols snapshotSymbols
+
 	// packages maps a packageKey to a *packageHandle.
 	// It may be invalidated when a file's content changes.
 	//
