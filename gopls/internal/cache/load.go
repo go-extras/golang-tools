@@ -302,6 +302,9 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	workspacePackages := computeWorkspacePackagesLocked(ctx, s, meta)
 	s.meta = meta
 	s.workspacePackages = workspacePackages
+	if !s.initialized && s.sequenceID == 0 && s.view.typ == GoModView {
+		s.initialSources = cleanModuleSources(s.view.root.Path(), scopes, pkgs)
+	}
 
 	s.mu.Unlock()
 
@@ -323,6 +326,29 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	}
 
 	return nil
+}
+
+// A failed, incomplete, or generated-input package anywhere in the
+// dependency graph makes go/packages discard its entire source list.
+// Check the returned roots too: refinement can introduce further errors.
+func cleanModuleSources(root string, scopes []loadScope, pkgs []*packages.Package) bool {
+	if len(scopes) != 2 || scopes[1] != packageLoadScope("builtin") {
+		return false
+	}
+	module, ok := scopes[0].(moduleLoadScope)
+	if !ok || module.dir != root {
+		return false
+	}
+	var main bool
+	for _, pkg := range pkgs {
+		if !packagesinternal.FromSourceList(pkg) || len(pkg.Errors) > 0 || pkg.PkgPath == "" {
+			return false
+		}
+		if pkg.Module != nil && pkg.Module.Main && pkg.Module.Dir == root && len(pkg.GoFiles) > 0 {
+			main = true
+		}
+	}
+	return main
 }
 
 type moduleErrorMap struct {

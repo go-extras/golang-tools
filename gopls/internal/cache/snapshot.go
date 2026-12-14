@@ -101,6 +101,10 @@ type Snapshot struct {
 	// view.initializationSema.
 	initialized bool
 
+	// initialSources belongs to this snapshot alone. Never copy it
+	// across a file change, even if initialization itself is inherited.
+	initialSources bool
+
 	// initialErr holds the last error resulting from initialization. If
 	// initialization fails, we only retry when the workspace modules change,
 	// to avoid too many go/packages calls.
@@ -1265,6 +1269,14 @@ func (s *Snapshot) InitializationError() *InitializationError {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.initialErr
+}
+
+// CleanInitialSources reports whether this view's first snapshot finished
+// a complete module load using the shared pure-Go metadata path.
+func (s *Snapshot) CleanInitialSources() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sequenceID == 0 && s.initialized && s.initialErr == nil && s.initialSources
 }
 
 // awaitLoaded awaits initialization and package reloading, and returns

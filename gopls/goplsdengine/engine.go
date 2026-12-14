@@ -88,3 +88,23 @@ func (e *Engine) MCPServer(sessionID string) *mcp.Server {
 	}
 	return goplsmcp.NewServer(session, server, nil)
 }
+
+// CleanInitialLoad reports whether the live session loaded the requested
+// module on its original snapshot without package-list errors. A false
+// result means the broker must check the workspace after initialization.
+func (e *Engine) CleanInitialLoad(sessionID, root string) bool {
+	session, _ := e.server.Session(sessionID)
+	if session == nil {
+		return false
+	}
+	views := session.Views()
+	if len(views) != 1 || views[0].Root().Path() != root {
+		return false
+	}
+	snapshot, release, err := views[0].Snapshot()
+	if err != nil {
+		return false
+	}
+	defer release()
+	return snapshot.CleanInitialSources()
+}

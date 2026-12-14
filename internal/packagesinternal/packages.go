@@ -8,6 +8,7 @@ package packagesinternal
 import "fmt"
 
 var GetDepsErrors = func(p any) []*PackageError { return nil }
+var FromSourceList = func(p any) bool { return false }
 
 type PackageError struct {
 	ImportStack []string // shortest path from package named on command line to this one

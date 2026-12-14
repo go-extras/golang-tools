@@ -610,6 +610,7 @@ func (state *golistState) listPackages(words []string, goVersion int, sourceFile
 			IgnoredFiles:    absJoin(p.Dir, p.IgnoredGoFiles, p.IgnoredOtherFiles),
 			ForTest:         p.ForTest,
 			depsErrors:      p.DepsErrors,
+			sourceList:      sourceFiles,
 			Module:          p.Module,
 		}
 

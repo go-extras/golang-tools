@@ -43,6 +43,7 @@ func TestSharedPureGoList(t *testing.T) {
 	if env.GoVersion != 27 {
 		t.Skip("optimization is specific to Go 1.27")
 	}
+	SetSharing(true)
 	session := NewSession(ctx, New(nil))
 	defer session.Shutdown(ctx)
 	_, snap, release, err := session.NewView(ctx, &Folder{Dir: root, Name: "workspace", Options: opts, Env: *env})
@@ -51,6 +52,9 @@ func TestSharedPureGoList(t *testing.T) {
 	}
 	defer release()
 	snap.AwaitInitialized(ctx)
+	if !snap.CleanInitialSources() {
+		t.Fatalf("no clean initial module load: %v", snap.InitializationError())
+	}
 
 	// Compare every package the loader returns, including both test
 	// variants, the generated test main, embed files and dependency edges.
@@ -82,6 +86,11 @@ func TestSharedPureGoList(t *testing.T) {
 		}
 		out := map[string]string{}
 		var loadErrors int
+		for _, pkg := range pkgs {
+			if packagesinternal.FromSourceList(pkg) == want[len(want)-1] {
+				t.Fatalf("wrong source-list marker for %s with -compiled=%v", pkg.ID, want)
+			}
+		}
 		packages.Visit(pkgs, nil, func(pkg *packages.Package) {
 			loadErrors += len(pkg.Errors)
 			data, err := json.Marshal([]any{pkg, pkg.ForTest, pkg.EmbedFiles, packagesinternal.GetDepsErrors(pkg)})
@@ -122,4 +131,15 @@ func TestSharedPureGoList(t *testing.T) {
 	}
 	wantBroken = true
 	compare(nil, sourceOnly, compiled)
+	second := NewSession(ctx, New(nil))
+	defer second.Shutdown(ctx)
+	_, broken, done, err := second.NewView(ctx, &Folder{Dir: root, Name: "workspace", Options: opts, Env: *env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	broken.AwaitInitialized(ctx)
+	if broken.CleanInitialSources() {
+		t.Fatal("missing import allowed a clean initial module load")
+	}
 }
