@@ -10,8 +10,10 @@ import (
 	"go/token"
 	"go/types"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +42,8 @@ func TestSharedTyperefsFollowContentAndImports(t *testing.T) {
 	firstCache, secondCache := newParseCache(0), newParseCache(0)
 	t.Cleanup(firstCache.stop)
 	t.Cleanup(secondCache.stop)
-	first, second := &Snapshot{view: &View{parseCache: firstCache}}, &Snapshot{view: &View{parseCache: secondCache}}
+	first := &packageHandleBuilder{s: &Snapshot{view: &View{parseCache: firstCache}}}
+	second := &packageHandleBuilder{s: &Snapshot{view: &View{parseCache: secondCache}}}
 	want, err := first.typerefData(t.Context(), id, imports, from)
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +79,83 @@ func TestSharedTyperefsFollowContentAndImports(t *testing.T) {
 	}
 }
 
+func TestSharedTyperefsReleaseSyntax(t *testing.T) {
+	defer SetSharing(sharing.enabled.Load())
+	SetSharing(true)
+	ctx := t.Context()
+	cache := New(nil)
+	s := NewSession(ctx, cache)
+	defer s.Shutdown(ctx)
+	snap := &packageHandleBuilder{s: &Snapshot{view: &View{parseCache: s.parseCache}}}
+	id := PackageID("example.test/refs-" + rand.Text())
+	const path = "example.test/dep"
+	imports := map[ImportPath]*metadata.Package{path: {ID: path, Name: "dep"}}
+	files := []file.Handle{}
+	for name, src := range map[string]string{
+		"a.go": "package a\nimport \"example.test/dep\"\nfunc F() dep.X { panic(1) }\n",
+		"b.go": "package a\nimport \"example.test/dep\"\nvar Array = [...]dep.Y{{}, {}}\n",
+		"c.go": "package a\nimport \"example.test/dep\"\ntype Broken struct { Z dep.Z; Bad \n",
+	} {
+		data := []byte(src)
+		files = append(files, &diskFile{uri: protocol.DocumentURI("file:///" + name), content: data, hash: file.HashOf(data)})
+	}
+	got, err := snap.typerefData(ctx, id, imports, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cache.diskParses.Stats()) != 0 {
+		t.Fatal("type reference indexing retained purged syntax")
+	}
+	SetSharing(false)
+	want, err := snap.typerefData(ctx, id, imports, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Encoding ranges over a map. Decode into a common index to compare
+	// all sorted declarations and their referenced package identities.
+	index := typerefs.NewPackageIndex()
+	actual, expected := typerefs.Decode(index, got), typerefs.Decode(index, want)
+	if len(expected) < 2 || !reflect.DeepEqual(actual, expected) {
+		t.Fatalf("got references %v, want %v", actual, expected)
+	}
+}
+
+func TestSharedTyperefsAcrossVariants(t *testing.T) {
+	defer SetSharing(sharing.enabled.Load())
+	SetSharing(true)
+	const uri = "file:///p.go"
+	fh := makeFakeFileHandle(uri, []byte("package p\nvar Shared int\n"))
+	byFile := map[protocol.DocumentURI][]*metadata.Package{uri: {{ID: "p"}, {ID: "p [p.test]"}}}
+	b := &packageHandleBuilder{byFile: byFile}
+	parse := func(b *packageHandleBuilder, fh file.Handle) *parsego.File {
+		pgfs, err := b.typerefFiles(t.Context(), []file.Handle{fh})
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		return pgfs[0]
+	}
+	var group sync.WaitGroup
+	var results [8]*parsego.File
+	for i := range results {
+		group.Go(func() { results[i] = parse(b, fh) })
+	}
+	group.Wait()
+	for _, pgf := range results {
+		if pgf == nil || pgf != results[0] {
+			t.Fatal("package variants parsed identical source more than once")
+		}
+	}
+	if parse(b, makeFakeFileHandle(uri, []byte("package p\nvar Changed int\n"))) == results[0] ||
+		parse(&packageHandleBuilder{byFile: byFile}, fh) == results[0] {
+		t.Fatal("syntax crossed a source or traversal boundary")
+	}
+	single := makeFakeFileHandle("file:///single.go", []byte("package p\n"))
+	if parse(b, single) == parse(b, single) {
+		t.Fatal("single-use syntax retained")
+	}
+}
+
 func BenchmarkSiblingTyperefData(b *testing.B) {
 	previous := sharing.enabled.Load()
 	SetSharing(true)
@@ -92,7 +172,7 @@ func BenchmarkSiblingTyperefData(b *testing.B) {
 	files := []file.Handle{makeFakeFileHandle(protocol.URIFromPath(filepath.Join(root, "seed.go")), source)}
 	cache := newParseCache(0)
 	b.Cleanup(cache.stop)
-	snapshot := &Snapshot{view: &View{parseCache: cache}}
+	snapshot := &packageHandleBuilder{s: &Snapshot{view: &View{parseCache: cache}}}
 	data, err := snapshot.typerefData(b.Context(), id, imports, files)
 	if err != nil {
 		b.Fatal(err)

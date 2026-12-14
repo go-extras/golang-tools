@@ -1045,13 +1045,13 @@ func (s *Snapshot) getPackageHandles(ctx context.Context, ids []PackageID) (map[
 	//
 	// On the first pass, build up a bidirectional graph of handle nodes, and collect leaves.
 	// Then build package handles from bottom up.
+	meta := s.MetadataGraph()
 	b := &packageHandleBuilder{
 		s:              s,
+		byFile:         meta.ForFile,
 		transitiveRefs: make(map[typerefs.IndexID]*partialRefs),
 		nodes:          make(map[typerefs.IndexID]*handleNode),
 	}
-
-	meta := s.MetadataGraph()
 
 	var leaves []*handleNode
 	var makeNode func(*handleNode, PackageID) *handleNode
@@ -1144,6 +1144,11 @@ func (s *Snapshot) getPackageHandles(ctx context.Context, ids []PackageID) (map[
 // sharing computed transitive reachability sets used to compute package keys.
 type packageHandleBuilder struct {
 	s *Snapshot
+
+	// Only files shared by package variants need their declaration syntax
+	// more than once. Keep it until this graph traversal finishes.
+	byFile        map[protocol.DocumentURI][]*metadata.Package
+	variantSyntax sync.Map // file.Identity -> func() *parsego.File
 
 	// nodes are assembled synchronously.
 	nodes map[typerefs.IndexID]*handleNode
@@ -1332,7 +1337,7 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 		if err != nil {
 			return err
 		}
-		refs, err := b.s.typerefs(ctx, n.mp, inputs.compiledGoFiles)
+		refs, err := b.typerefs(ctx, n.mp, inputs.compiledGoFiles)
 		if err != nil {
 			return err
 		}
@@ -1477,7 +1482,8 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 
 // typerefs returns typerefs for the package described by m and cgfs, after
 // either computing it or loading it from the file cache.
-func (s *Snapshot) typerefs(ctx context.Context, mp *metadata.Package, cgfs []file.Handle) (map[string][]typerefs.Symbol, error) {
+func (b *packageHandleBuilder) typerefs(ctx context.Context, mp *metadata.Package, cgfs []file.Handle) (map[string][]typerefs.Symbol, error) {
+	s := b.s
 	imports := make(map[ImportPath]*metadata.Package)
 	for impPath, id := range mp.DepsByImpPath {
 		if id != "" {
@@ -1485,7 +1491,7 @@ func (s *Snapshot) typerefs(ctx context.Context, mp *metadata.Package, cgfs []fi
 		}
 	}
 
-	data, err := s.typerefData(ctx, mp.ID, imports, cgfs)
+	data, err := b.typerefData(ctx, mp.ID, imports, cgfs)
 	if err != nil {
 		return nil, err
 	}
@@ -1501,13 +1507,13 @@ func (s *Snapshot) typerefs(ctx context.Context, mp *metadata.Package, cgfs []fi
 
 // typerefData retrieves encoded typeref data from the filecache, or computes it on
 // a cache miss.
-func (s *Snapshot) typerefData(ctx context.Context, id PackageID, imports map[ImportPath]*metadata.Package, cgfs []file.Handle) ([]byte, error) {
+func (b *packageHandleBuilder) typerefData(ctx context.Context, id PackageID, imports map[ImportPath]*metadata.Package, cgfs []file.Handle) ([]byte, error) {
 	key := typerefsKey(id, imports, cgfs)
 	if data, ok := filecache.GetOrFatal(typerefsKind, key, filecache.Bytes); ok {
 		return data, nil
 	}
 
-	pgfs, err := s.view.parseCache.parseFiles(ctx, token.NewFileSet(), parsego.Full&^parser.ParseComments, true, cgfs...)
+	pgfs, err := b.typerefFiles(ctx, cgfs)
 	if err != nil {
 		return nil, err
 	}
@@ -1521,6 +1527,45 @@ func (s *Snapshot) typerefData(ctx context.Context, id PackageID, imports map[Im
 	}()
 
 	return data, nil
+}
+
+// typerefFiles parses declarations with function bodies removed. The
+// truncated positions make these trees unsuitable for type checking,
+// symbol ranges, or editor requests.
+func (b *packageHandleBuilder) typerefFiles(ctx context.Context, files []file.Handle) ([]*parsego.File, error) {
+	const mode = parsego.Full &^ parser.ParseComments
+	if !sharing.enabled.Load() {
+		return b.s.view.parseCache.parseFiles(ctx, token.NewFileSet(), mode, true, files...)
+	}
+
+	// Package handles are already evaluated in parallel. Keep these trees
+	// local to a single indexing pass instead of the session's parse cache.
+	pgfs := make([]*parsego.File, len(files))
+	for i, fh := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		src, err := fh.Content()
+		if err != nil {
+			return nil, err
+		}
+		parse := func() *parsego.File {
+			// The index reads only declarations. No token positions escape.
+			pgf, _ := parsego.Parse(ctx, token.NewFileSet(), fh.URI(), src, mode, true)
+			sharing.parses.Add(1)
+			return pgf
+		}
+		if id := fh.Identity(); len(b.byFile[id.URI]) > 1 && id.Hash != (file.Hash{}) {
+			once, hit := b.variantSyntax.LoadOrStore(id, sync.OnceValue(parse))
+			if hit {
+				sharing.parseHits.Add(1)
+			}
+			pgfs[i] = once.(func() *parsego.File)()
+		} else {
+			pgfs[i] = parse()
+		}
+	}
+	return pgfs, ctx.Err()
 }
 
 // typerefsKey produces a key for the reference information produced by the
