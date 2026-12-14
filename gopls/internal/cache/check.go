@@ -1830,8 +1830,14 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 			return nil, ctx.Err()
 		}
 
+		// With precomputed imports, Files neither observes cancellation
+		// nor does I/O. Recheck demand before using the completed result.
 		// Type checking errors are handled via the config, so ignore them here.
-		_ = check.Files(files) // 50us-15ms, depending on size of package
+		if imports != nil {
+			checkWhileNeeded(ctx, func() { _ = check.Files(files) })
+		} else {
+			_ = check.Files(files)
+		}
 
 		// If the context was cancelled, we may have returned a ton of transient
 		// errors to the type checker. Swallow them.

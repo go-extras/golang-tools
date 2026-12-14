@@ -557,7 +557,11 @@ func (an *analysisNode) runCached(ctx context.Context, key file.Hash) (*analyzeS
 	}
 
 	// Cache miss: do the work.
-	return inFlightAnalyses.get(ctx, key, func(ctx context.Context) (*analyzeSummary, error) {
+	// An edit can invalidate a request while another client needs the
+	// identical dependency summary. Only share the analysis result under
+	// its existing key. Syntax and imports stay in the original batch.
+	track := sharing.enabled.Load() && !an.ph.shareable && len(an.preds) > 0
+	return inFlightAnalyses.getWithDemand(ctx, key, track, func(ctx context.Context) (*analyzeSummary, error) {
 		summary, err := an.run(ctx)
 		if err != nil {
 			return nil, err
