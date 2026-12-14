@@ -1744,6 +1744,42 @@ func localPackageKey(inputs *typeCheckInputs) file.Hash {
 	return hash
 }
 
+// typeInfoHints estimates the two largest maps populated by go/types.
+// Generated code ranges from a single string to millions of expressions.
+// Use source length only to decide whether counting syntax is worthwhile.
+func typeInfoHints(files []*parsego.File) (typed, uses int) {
+	var size int
+	for _, f := range files {
+		if f.ParseErr != nil {
+			return 0, 0
+		}
+		size += len(f.Src)
+	}
+	if size < 64<<10 {
+		return 0, 0
+	}
+
+	var exprs, idents int
+	for _, f := range files {
+		ast.Inspect(f.File, func(n ast.Node) bool {
+			switch n.(type) {
+			case *ast.KeyValueExpr:
+				// The key and value have their own entries.
+			case *ast.Ident:
+				idents++
+			case ast.Expr:
+				exprs++
+			}
+			return true
+		})
+	}
+	// Most identifiers are uses. Fewer need a separate Types entry
+	// (for example, Sel in x.Sel does not). Leave room for roughly
+	// two thirds in Types and seven eighths in Uses. Both maps grow
+	// normally if the actual distribution differs.
+	return exprs + idents - idents/3, idents * 7 / 8
+}
+
 // checkPackage type checks the parsed source files in compiledGoFiles.
 // (The resulting pkg also holds the parsed but not type-checked goFiles.)
 // deps holds the future results of type-checking the direct dependencies.
@@ -1764,16 +1800,6 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 		fset:       fset, // must match parse call below
 		types:      types.NewPackage(string(inputs.pkgPath), string(inputs.name)),
 		typesSizes: inputs.sizes,
-		typesInfo: &types.Info{
-			Types:        make(map[ast.Expr]types.TypeAndValue),
-			Defs:         make(map[*ast.Ident]types.Object),
-			Uses:         make(map[*ast.Ident]types.Object),
-			Implicits:    make(map[ast.Node]types.Object),
-			Instances:    make(map[*ast.Ident]types.Instance),
-			Selections:   make(map[*ast.SelectorExpr]*types.Selection),
-			Scopes:       make(map[ast.Node]*types.Scope),
-			FileVersions: make(map[*ast.File]string),
-		},
 	}
 
 	// Collect parsed files from the type check pass, capturing parse errors from
@@ -1795,6 +1821,24 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 	pkg.asmFiles, err = parseAsmFiles(ctx, inputs.asmFiles...)
 	if err != nil {
 		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var typed, uses int
+	if sharing.enabled.Load() && inputs.pkgPath != "unsafe" {
+		typed, uses = typeInfoHints(pkg.compiledGoFiles)
+	}
+	pkg.typesInfo = &types.Info{
+		Types:        make(map[ast.Expr]types.TypeAndValue, typed),
+		Defs:         make(map[*ast.Ident]types.Object),
+		Uses:         make(map[*ast.Ident]types.Object, uses),
+		Implicits:    make(map[ast.Node]types.Object),
+		Instances:    make(map[*ast.Ident]types.Instance),
+		Selections:   make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:       make(map[ast.Node]*types.Scope),
+		FileVersions: make(map[*ast.File]string),
 	}
 
 	// Use the default type information for the unsafe package.

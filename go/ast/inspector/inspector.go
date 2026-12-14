@@ -239,7 +239,7 @@ func traverse(files []*ast.File) []event {
 	}
 	// This estimate is based on the net/http package.
 	capacity := extent * 33 / 100
-	if capacity >= 1e6 {
+	if capacity >= 1<<15 { // about 1 MiB of events on a 64-bit machine
 		// Generated tables can need millions of events, or just a few
 		// for a single large string. Count the nodes before allocating
 		// a large slice to avoid both overestimation and repeated copies.

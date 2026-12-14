@@ -13,14 +13,15 @@ import (
 
 func TestLargePackageEventCapacity(t *testing.T) {
 	// A sparse generated file can have a large extent with few nodes.
-	// Use a gap in positions instead of allocating megabytes of padding.
+	// A gap in positions pushes the package above the 1 MiB event
+	// threshold even though each file alone is below it.
 	var files []*ast.File
 	for range 2 {
 		f, err := parser.ParseFile(token.NewFileSet(), "p.go", "// Package p.\npackage p\nvar a = []int{1, 2}", parser.ParseComments)
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.Decls[0].(*ast.GenDecl).Specs[0].(*ast.ValueSpec).Values[0].(*ast.CompositeLit).Rbrace += 2 << 20
+		f.Decls[0].(*ast.GenDecl).Specs[0].(*ast.ValueSpec).Values[0].(*ast.CompositeLit).Rbrace += 64 << 10
 		files = append(files, f)
 	}
 	var want []ast.Node
