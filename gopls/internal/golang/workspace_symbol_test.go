@@ -8,7 +8,42 @@ import (
 	"testing"
 
 	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/protocol"
 )
+
+func TestSymbolStoreCutoff(t *testing.T) {
+	symbol := func(name, uri string) *scoredSymbol {
+		return &scoredSymbol{score: 1, info: protocol.SymbolInformation{
+			Name:     name,
+			Location: protocol.Location{URI: protocol.DocumentURI(uri)},
+		}}
+	}
+	for _, test := range []struct {
+		name        string
+		first, last *scoredSymbol
+	}{
+		{"shorter", symbol("Z", ""), symbol("AA", "")},
+		{"lexical", symbol("AA", ""), symbol("AB", "")},
+		{"location", symbol("A", "file:///a.go"), symbol("A", "file:///b.go")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// A full worker or merged store has just one place left for
+			// two equally scored matches. Either worker can finish first.
+			for _, order := range [][]*scoredSymbol{{test.first, test.last}, {test.last, test.first}} {
+				var store symbolStore
+				for range maxSymbols - 1 {
+					store.store(&scoredSymbol{score: 2})
+				}
+				for _, item := range order {
+					store.store(item)
+				}
+				if got := store.res[maxSymbols-1]; got != test.first {
+					t.Errorf("last match = %v, want %v", got.info, test.first.info)
+				}
+			}
+		})
+	}
+}
 
 func TestParseQuery(t *testing.T) {
 	tests := []struct {
