@@ -233,12 +233,27 @@ func traverse(files []*ast.File) []event {
 	// (We use End-Pos not FileStart-FileEnd to neglect
 	// the effect of long doc comments.)
 	// This makes traverse faster by 4x (!).
-	var extent int
+	var extent int64
 	for _, f := range files {
-		extent += int(f.End() - f.Pos())
+		extent += int64(f.End() - f.Pos())
 	}
 	// This estimate is based on the net/http package.
-	capacity := min(extent*33/100, 1e6) // impose some reasonable maximum (1M)
+	capacity := extent * 33 / 100
+	if capacity >= 1e6 {
+		// Generated tables can need millions of events, or just a few
+		// for a single large string. Count the nodes before allocating
+		// a large slice to avoid both overestimation and repeated copies.
+		// Each visit contributes one push and one pop.
+		capacity = 0
+		for _, f := range files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				if n != nil {
+					capacity += 2
+				}
+				return true
+			})
+		}
+	}
 
 	v := &visitor{
 		events: make([]event, 0, capacity),
