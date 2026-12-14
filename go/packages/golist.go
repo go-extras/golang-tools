@@ -471,8 +471,16 @@ func (p *jsonPackage) needsCompilerInputs() bool {
 }
 
 func (state *golistState) listPackages(words []string, goVersion int, sourceFiles bool) (*DriverResponse, error) {
-	buf, err := state.invokeGo("list", golistargs(state.cfg, words, goVersion, sourceFiles)...)
+	query := words
+	work := sourceFiles && canListWork(state.cfg, words)
+	if work {
+		query = []string{"work", "builtin"}
+	}
+	buf, err := state.invokeGo("list", golistargs(state.cfg, query, goVersion, sourceFiles)...)
 	if err != nil {
+		if work && state.cfg.Context.Err() == nil {
+			return state.listPackages(words, goVersion, false)
+		}
 		return nil, err
 	}
 
@@ -764,6 +772,10 @@ func (state *golistState) listPackages(words []string, goVersion int, sourceFile
 		}
 
 		pkgs[pkg.ID] = pkg
+	}
+
+	if work && !state.workCoversModule(seen) {
+		return state.listPackages(words, goVersion, false)
 	}
 
 	for id, errs := range additionalErrors {
