@@ -52,11 +52,10 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 				return nil
 			}
 
-			pgfs, err := s.view.parseCache.parseFiles(ctx, token.NewFileSet(), parsego.Full&^parser.ParseComments, false, fhs...)
+			pkg, err := s.view.parseCache.symbolPackage(ctx, fhs)
 			if err != nil {
 				return err
 			}
-			pkg := symbols.New(pgfs)
 
 			// Store the resulting data in the cache.
 			go func() {
@@ -72,6 +71,42 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 	}
 
 	return res, g.Wait()
+}
+
+// symbolPackage extracts declarations in source order. The package index
+// is already cached by content. In a shared process, keeping a second tree
+// without comments for every dependency can outlive the entire search.
+// Packages are processed concurrently by Symbols. Within one package a
+// file's syntax can be released as soon as its symbol ranges are known.
+func (c *parseCache) symbolPackage(ctx context.Context, fhs []file.Handle) (*symbols.Package, error) {
+	const mode = parsego.Full &^ parser.ParseComments
+	if !sharing.enabled.Load() {
+		pgfs, err := c.parseFiles(ctx, token.NewFileSet(), mode, false, fhs...)
+		if err != nil {
+			return nil, err
+		}
+		return symbols.New(pgfs), nil
+	}
+
+	pkg := new(symbols.Package)
+	for _, fh := range fhs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		src, err := fh.Content()
+		if err != nil {
+			return nil, err
+		}
+		// Symbol ranges are relative to the file. No token.Pos escapes.
+		// Keep bodies intact so subsequent declarations retain their offsets.
+		pgf, _ := parsego.Parse(ctx, token.NewFileSet(), fh.URI(), src, mode, false)
+		sharing.parses.Add(1)
+		pkg.AddFile(pgf)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return pkg, nil
 }
 
 func symbolKey(ctx context.Context, mp *metadata.Package, fs file.Source) (file.Hash, []file.Handle, error) {
