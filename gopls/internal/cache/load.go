@@ -387,6 +387,9 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) (*pack
 	if !allowNetwork {
 		cfg.Env = append(cfg.Env, "GOPROXY=off")
 	}
+	if sharing.enabled.Load() {
+		cfg.Mode |= packages.LoadMode(packagesinternal.TrySourceFiles)
+	}
 	// We want to type check cgo code if go/types supports it.
 	if typesinternal.SetUsesCgo(&types.Config{}) {
 		cfg.Mode |= packages.LoadMode(packagesinternal.TypecheckCgo)

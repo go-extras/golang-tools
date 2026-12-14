@@ -121,6 +121,10 @@ const (
 	// NeedTarget adds Target.
 	NeedTarget
 
+	// trySourceFiles lets gopls use the selected source files when the
+	// Go command has no compiler-generated files or imports to add.
+	trySourceFiles
+
 	// Be sure to update loadmode_string.go when adding new items!
 )
 
@@ -574,6 +578,7 @@ func init() {
 	}
 	packagesinternal.TypecheckCgo = int(typecheckCgo)
 	packagesinternal.DepsErrors = int(needInternalDepsErrors)
+	packagesinternal.TrySourceFiles = int(trySourceFiles)
 }
 
 // An Error describes a problem with a package's metadata, syntax, or types.

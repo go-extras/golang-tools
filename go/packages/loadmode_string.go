@@ -28,6 +28,7 @@ var modes = [...]struct {
 	{NeedEmbedFiles, "NeedEmbedFiles"},
 	{NeedEmbedPatterns, "NeedEmbedPatterns"},
 	{NeedTarget, "NeedTarget"},
+	{trySourceFiles, "trySourceFiles"},
 }
 
 func (mode LoadMode) String() string {
