@@ -4,10 +4,66 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go/token"
 	"testing"
 
+	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/file"
 )
+
+func TestSharedSymbolsReuseCleanDiskSyntax(t *testing.T) {
+	skipIfNoParseCache(t)
+	defer SetSharing(sharing.enabled.Load())
+	SetSharing(true)
+	ctx := t.Context()
+	cache := New(nil)
+	writer, reader := NewSession(ctx, cache), NewSession(ctx, cache)
+	defer reader.Shutdown(ctx)
+
+	saved := func(src string) *diskFile {
+		data := []byte(src)
+		return &diskFile{uri: "file:///p.go", content: data, hash: file.HashOf(data)}
+	}
+	disk := saved("package p\r\n//line other.go:200\r\n/* 🐝 */ type T struct { S /* tag */; V int }\r\nfunc (*T) F() {}\r\n")
+	broken := saved("package p\nfunc Broken(\n")
+	broken.uri = "file:///broken.go"
+	files, err := writer.parseCache.parseFiles(ctx, token.NewFileSet(), parsego.Full, false, disk, broken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files[0].ParseErr != nil || files[1].ParseErr == nil {
+		t.Fatal("invalid parse fixtures")
+	}
+	check := func(fh file.Handle, wantParses int64) {
+		t.Helper()
+		SetSharing(false)
+		control := newParseCache(0)
+		defer control.stop()
+		want, err := control.symbolPackage(ctx, []file.Handle{fh})
+		if err != nil {
+			t.Fatal(err)
+		}
+		SetSharing(true)
+		before := GetSharingStats()
+		got, err := reader.parseCache.symbolPackage(ctx, []file.Handle{fh})
+		if err != nil || !bytes.Equal(got.Encode(), want.Encode()) {
+			t.Fatalf("got %v, %v, want %v", got, err, want)
+		}
+		after := GetSharingStats()
+		if n := after.Parses - before.Parses; n != wantParses || after.ParseHits-before.ParseHits != 1-wantParses {
+			t.Fatalf("got %d new parses and %d hits, want %d new parses", n, after.ParseHits-before.ParseHits, wantParses)
+		}
+	}
+	check(disk, 0)
+	check(broken, 1)
+	check(saved("package p\nvar Replace int\n"), 1)
+	check(&overlay{uri: disk.uri, content: disk.content, hash: disk.hash}, 1)
+	other := *disk
+	other.uri = "file:///copy.go"
+	check(&other, 1)
+	writer.Shutdown(ctx)
+	check(disk, 1) // symbol lookup must not keep the parse alive
+}
 
 func TestSharedSymbolsDropSyntax(t *testing.T) {
 	skipIfNoParseCache(t)

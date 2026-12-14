@@ -312,6 +312,18 @@ func (store *Store) PromiseWithHit(key any, function Function) (*Promise, func()
 	return p, release, ok
 }
 
+// Cached returns the result of a completed promise, or nil if there is
+// none. It neither starts work nor keeps a reference in the store.
+func (s *Store) Cached(key any) any {
+	s.promisesMu.Lock()
+	p := s.promises[key]
+	s.promisesMu.Unlock()
+	if p == nil {
+		return nil
+	}
+	return p.Cached()
+}
+
 // Stats returns the number of each type of key in the store.
 func (s *Store) Stats() map[reflect.Type]int {
 	result := map[reflect.Type]int{}

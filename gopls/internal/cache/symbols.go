@@ -88,6 +88,9 @@ func (c *parseCache) symbolPackage(ctx context.Context, fhs []file.Handle) (*sym
 		return symbols.New(pgfs), nil
 	}
 
+	c.mu.Lock()
+	store := c.disk
+	c.mu.Unlock()
 	pkg := new(symbols.Package)
 	for _, fh := range fhs {
 		if err := ctx.Err(); err != nil {
@@ -96,6 +99,18 @@ func (c *parseCache) symbolPackage(ctx context.Context, fhs []file.Handle) (*sym
 		src, err := fh.Content()
 		if err != nil {
 			return nil, err
+		}
+		// Comments don't affect declaration names or ranges in valid
+		// syntax. Reuse a completed type-check parse of these exact bytes
+		// if a session still holds it. Keep parser recovery on the original
+		// mode, and never use a tree with function bodies removed.
+		if disk, ok := fh.(*diskFile); ok && store != nil {
+			key := diskParseKey{parseKey{uri: disk.uri, mode: parsego.Full}, disk.hash}
+			if pgf, _ := store.Cached(key).(*parsego.File); pgf != nil && pgf.ParseErr == nil && !pgf.Fixed() {
+				sharing.parseHits.Add(1)
+				pkg.AddFile(pgf)
+				continue
+			}
 		}
 		// Symbol ranges are relative to the file. No token.Pos escapes.
 		// Keep bodies intact so subsequent declarations retain their offsets.
