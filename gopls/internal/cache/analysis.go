@@ -198,12 +198,18 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 			// -- preorder --
 
 			an = &analysisNode{
-				parseCache:  s.view.parseCache,
 				fsource:     s, // expose only ReadFile
 				batch:       batch,
 				ph:          ph,
 				analyzers:   facty, // all nodes run at least the facty analyzers
 				stableNames: stableNames,
+			}
+			// A dependency outside the workspace supplies facts to this
+			// analysis. Once we have its summary, the typing cache needn't
+			// retain its full syntax for a minute. A root may also appear
+			// as a dependency, so check the complete set of requested IDs.
+			if _, root := pkgs[id]; !root && sharing.enabled.Load() && !ph.shareable && !s.IsWorkspacePackage(id) {
+				an.transientParses = s.view.parseCache
 			}
 			nodes[id] = an
 
@@ -450,7 +456,7 @@ func (an *analysisNode) decrefPreds() {
 // its summary field is populated, either from the cache (hit), or by
 // type-checking and analyzing syntax (miss).
 type analysisNode struct {
-	parseCache      *parseCache                 // shared parse cache
+	transientParses *parseCache                 // release full disk parses after dependency analysis, if non-nil
 	fsource         file.Source                 // Snapshot.ReadFile, for use by Pass.ReadFile
 	batch           *typeCheckBatch             // type checking batch, for shared type checking
 	ph              *packageHandle              // package handle, for key and reachability analysis
@@ -698,6 +704,9 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 			panic("root has nil action.summary (#60551)")
 		}
 		summaries[root.stableName] = root.summary
+	}
+	if an.transientParses != nil {
+		an.transientParses.releaseDependencyFiles(pkg.pkg.CompiledGoFiles())
 	}
 
 	return &analyzeSummary{

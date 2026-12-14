@@ -295,6 +295,24 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 	return promises, firstReadError
 }
 
+// releaseDependencyFiles evicts only this session's full disk parses of
+// the analyzed files. Other sessions keep their own references. A newer
+// parse of the same URI, an overlay or a parse in another mode must survive.
+func (c *parseCache) releaseDependencyFiles(files []*parsego.File) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, f := range files {
+		key := parseKey{uri: f.URI, mode: parsego.Full}
+		e := c.m[key]
+		if e == nil || e.release == nil || e.promise.Cached() != f {
+			continue
+		}
+		delete(c.m, key)
+		heap.Remove(&c.lru, e.lruIndex)
+		e.releaseDisk()
+	}
+}
+
 func (c *parseCache) gc() {
 	const period = 10 * time.Second // gc period
 	timer := time.NewTicker(period)
