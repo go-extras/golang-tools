@@ -89,6 +89,11 @@ func New(store *memoize.Store) *Cache {
 type Cache struct {
 	id string
 
+	// diskParses shares work only while a session holds a matching entry
+	// in its parse cache. Always evict the last reference, even if the
+	// caller supplied a store with a different retention policy.
+	diskParses memoize.Store
+
 	// store holds cached calculations.
 	//
 	// TODO(rfindley): at this point, these are not important, as we've moved our

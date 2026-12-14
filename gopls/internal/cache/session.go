@@ -49,6 +49,9 @@ func NewSession(ctx context.Context, c *Cache) *Session {
 		parseCache:  newParseCache(1 * time.Minute), // keep recently parsed files for a minute, to optimize typing CPU
 		viewMap:     make(map[protocol.DocumentURI]*View),
 	}
+	if sharing.enabled.Load() {
+		s.parseCache.disk = &c.diskParses
+	}
 	event.Log(ctx, "New session", KeyCreateSession.Of(s))
 	return s
 }

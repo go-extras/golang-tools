@@ -275,6 +275,13 @@ func NewStore(policy EvictionPolicy) *Store {
 // Once the last reference has been released, the promise is removed from the
 // store.
 func (store *Store) Promise(key any, function Function) (*Promise, func()) {
+	p, release, _ := store.PromiseWithHit(key, function)
+	return p, release
+}
+
+// PromiseWithHit is like Promise and reports whether the promise already
+// existed. It need not have completed, or even started running.
+func (store *Store) PromiseWithHit(key any, function Function) (*Promise, func(), bool) {
 	store.promisesMu.Lock()
 	p, ok := store.promises[key]
 	if !ok {
@@ -302,7 +309,7 @@ func (store *Store) Promise(key any, function Function) (*Promise, func()) {
 		store.promisesMu.Unlock()
 	}
 
-	return p, release
+	return p, release, ok
 }
 
 // Stats returns the number of each type of key in the store.

@@ -101,6 +101,7 @@ type parseCache struct {
 	done        chan struct{} // closed when GC is stopped
 
 	mu    sync.Mutex
+	disk  *memoize.Store // optional, owned by the parent Cache
 	m     map[parseKey]*parseCacheEntry
 	lru   queue  // min-atime priority queue of *parseCacheEntry
 	clock uint64 // clock time, incremented when the cache is updated
@@ -120,9 +121,18 @@ func newParseCache(expireAfter time.Duration) *parseCache {
 	return c
 }
 
-// stop causes the GC goroutine to exit.
+// stop ends retention by this session. A snapshot can outlive shutdown,
+// so later parses must still work without acquiring new references.
 func (c *parseCache) stop() {
 	close(c.done)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.disk != nil {
+		c.disk = nil
+		for _, e := range c.m {
+			e.releaseDisk()
+		}
+	}
 }
 
 // parseKey uniquely identifies a parsed Go file.
@@ -132,13 +142,28 @@ type parseKey struct {
 	purgeFuncBodies bool
 }
 
+// Unlike the session-local slot, an entry shared between sessions may
+// coexist with an older snapshot of the same URI.
+type diskParseKey struct {
+	parseKey
+	hash file.Hash
+}
+
 type parseCacheEntry struct {
 	key      parseKey
 	hash     file.Hash
 	promise  *memoize.Promise // memoize.Promise[*parsego.File]
+	release  func()           // drops this session's reference to a disk parse
 	atime    uint64           // clock time of last access, for use in LRU sorting
 	walltime time.Time        // actual time of last access, for use in time-based eviction; too coarse for LRU on some systems
 	lruIndex int              // owned by the queue implementation
+}
+
+func (e *parseCacheEntry) releaseDisk() {
+	if e.release != nil {
+		e.release()
+		e.release = nil
+	}
 }
 
 // startParse prepares a parsing pass, creating new promises in the cache for
@@ -192,11 +217,12 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 				// A cache hit, for a different version. Delete it.
 				delete(c.m, e.key)
 				heap.Remove(&c.lru, e.lruIndex)
+				e.releaseDisk()
 			}
 		}
 
 		uri := fh.URI()
-		promise := memoize.NewPromise("parseCache.parse", func(ctx context.Context, _ any) any {
+		parse := func(ctx context.Context, _ any) any {
 			// Allocate 2*len(content)+parsePadding to allow for re-parsing once
 			// inside of parseGoSrc without exceeding the allocated space.
 			base, nextBase := allocateParseSpace(2*len(content) + parsePadding)
@@ -233,7 +259,20 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 				pgf = pgf2
 			}
 			return pgf
-		})
+		}
+		// Only immutable disk handles participate. An editor overlay never
+		// supplies bytes for another session, even while saving a document.
+		var promise *memoize.Promise
+		var release func()
+		if disk, ok := fh.(*diskFile); ok && c.disk != nil {
+			var hit bool
+			promise, release, hit = c.disk.PromiseWithHit(diskParseKey{key, disk.hash}, parse)
+			if hit {
+				sharing.parseHits.Add(1)
+			}
+		} else {
+			promise = memoize.NewPromise("parseCache.parse", parse)
+		}
 		promises[i] = promise
 
 		// add new entry; entries are gc'ed asynchronously
@@ -241,6 +280,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 			key:      key,
 			hash:     fh.Identity().Hash,
 			promise:  promise,
+			release:  release,
 			atime:    c.clock,
 			walltime: walltime,
 		}
@@ -280,6 +320,7 @@ func (c *parseCache) gcOnce() {
 		e := heap.Pop(&c.lru).(*parseCacheEntry)
 		if now.Sub(e.walltime) >= c.expireAfter {
 			delete(c.m, e.key)
+			e.releaseDisk()
 		} else {
 			heap.Push(&c.lru, e)
 			break
