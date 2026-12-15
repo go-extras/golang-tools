@@ -246,8 +246,18 @@ func get(kind string, key [32]byte) ([]byte, error) {
 // - faulty hardware.
 // See issue #67433.
 func Set(kind string, key [32]byte, value []byte) error {
-	memCache.Set(memKey{kind, key}, value, len(value))
+	return PrepareSet(kind, key, value)()
+}
 
+// PrepareSet makes an immutable value available in the bounded memory
+// cache immediately. Call the returned function once to persist it. The
+// memory entry is subject to the same eviction and write errors as [Set].
+func PrepareSet(kind string, key [32]byte, value []byte) func() error {
+	memCache.Set(memKey{kind, key}, value, len(value))
+	return func() error { return writeDisk(kind, key, value) }
+}
+
+func writeDisk(kind string, key [32]byte, value []byte) error {
 	// Set the active event to wake up the GC.
 	select {
 	case active <- struct{}{}:

@@ -103,35 +103,58 @@ func (s *Snapshot) residentSummary(an *analysisNode, root bool) *analyzeSummary 
 	return summary
 }
 
-// runShared is runCached for a package whose results are shared. Callers
-// that join a run in progress receive it under their own folder.
-func (an *analysisNode) runShared(ctx context.Context, key file.Hash, root protocol.DocumentURI) (*analyzeSummary, error) {
-	const cacheKind = "analysis-shared"
-	if stored, ok := filecache.GetOrFatal(cacheKind, key, analyzeSummaryCodec.Decode); ok {
-		sharing.analysisHits.Add(1)
-		return relocateSummary(stored, sharedAnalysisRoot, root), nil
+// runShared coalesces disk reads as well as computation. Relocatable
+// summaries use a distinct key and a placeholder for the checkout. Other
+// summaries, including module dependencies, keep their original paths.
+func (an *analysisNode) runShared(ctx context.Context, key file.Hash) (*analyzeSummary, error) {
+	root, relocate := an.sharedAnalysisFolder()
+	kind := "analysis"
+	if relocate {
+		kind = "analysis-shared"
 	}
-	// The key cannot equal an ordinary analysis key, so the summaries in
-	// flight under it are always relative to the placeholder.
-	stored, err := inFlightAnalyses.get(ctx, key, func(ctx context.Context) (*analyzeSummary, error) {
-		summary, err := an.run(ctx)
+	stored, ok := filecache.GetMemory(kind, key, analyzeSummaryCodec.Decode)
+	if ok {
+		sharing.analysisHits.Add(1)
+	} else {
+		// An edit can cancel a caller while another needs the same
+		// dependency. Syntax and imports stay in the original batch.
+		track := !an.ph.shareable && len(an.preds) > 0
+		var err error
+		stored, err = inFlightAnalyses.getWithDemand(ctx, key, track, func(ctx context.Context) (*analyzeSummary, error) {
+			// A previous computation may have finished between the
+			// memory lookup and our acquisition of the future.
+			if summary, ok := filecache.GetOrFatal(kind, key, analyzeSummaryCodec.Decode); ok {
+				sharing.analysisHits.Add(1)
+				return summary, nil
+			}
+			summary, err := an.run(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if relocate {
+				summary = relocateSummary(summary, root, sharedAnalysisRoot)
+			}
+			// Publish before releasing the future. A backlog of writes
+			// must not leave the next caller with neither the result
+			// nor a computation it can join.
+			persist := filecache.PrepareSet(kind, key, analyzeSummaryCodec.Encode(summary))
+			go func() {
+				cacheLimit <- unit{}
+				defer func() { <-cacheLimit }()
+				if err := persist(); err != nil {
+					event.Error(ctx, "internal error updating shared analysis cache", err)
+				}
+			}()
+			return summary, nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		stored := relocateSummary(summary, root, sharedAnalysisRoot)
-		go func() {
-			cacheLimit <- unit{}
-			defer func() { <-cacheLimit }()
-			if err := filecache.Set(cacheKind, key, analyzeSummaryCodec.Encode(stored)); err != nil {
-				event.Error(ctx, "internal error updating shared analysis cache", err)
-			}
-		}()
-		return stored, nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	return relocateSummary(stored, sharedAnalysisRoot, root), nil
+	if relocate {
+		return relocateSummary(stored, sharedAnalysisRoot, root), nil
+	}
+	return stored, nil
 }
 
 // relocateSummary returns a copy of s that names the files under folder

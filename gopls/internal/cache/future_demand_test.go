@@ -122,24 +122,27 @@ func testAnalysisDemand(t *testing.T, join string) {
 	next.ph.localInputs.sizes = &demandSizes{Sizes: next.ph.localInputs.sizes, hook: func() {
 		t.Error("type-checked the same dependency twice")
 	}}
+	if join == "after analysis" {
+		// Hold every writer slot until the next edit has its result.
+		// No disk write can bridge the gap after the future is removed.
+		for range cap(cacheLimit) {
+			cacheLimit <- unit{}
+			defer func() { <-cacheLimit }()
+		}
+	}
 	got, err := first.runCached(ctx, key)
 	wg.Wait()
 	if !ran || got != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("first client: ran=%v summary=%v err=%v", ran, got, err)
 	}
 	if join == "after analysis" {
-		// The file cache write is asynchronous.
-		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
-			if _, ok := filecache.GetOrFatal("analysis", key, analyzeSummaryCodec.Decode); ok {
-				s, err := next.runCached(t.Context(), key)
-				if err != nil || s == nil || !s.Compiles || s.Actions["handoff"] == nil || s.Actions["handoff"].Err != "" {
-					t.Errorf("next edit received an incomplete analysis: %+v, %v", s, err)
-				}
-				return
-			}
-			time.Sleep(time.Millisecond)
+		if _, ok := filecache.GetMemory("analysis", key, analyzeSummaryCodec.Decode); !ok {
+			t.Fatal("completed analysis was unavailable while its write waited")
 		}
-		t.Fatal("discarded completed dependency analysis")
+		s, err := next.runCached(t.Context(), key)
+		if err != nil || s == nil || !s.Compiles || s.Actions["handoff"] == nil || s.Actions["handoff"].Err != "" {
+			t.Errorf("next edit received an incomplete analysis: %+v, %v", s, err)
+		}
 	}
 }
 

@@ -34,13 +34,14 @@ func TestGetMemory(t *testing.T) {
 	if _, ok := filecache.GetMemory(kind, key, decode); ok || calls != 0 {
 		t.Fatal("decoded a missing value")
 	}
-	if err := filecache.Set(kind, key, []byte("first")); err != nil {
-		t.Fatal(err)
-	}
+	persist := filecache.PrepareSet(kind, key, []byte("first"))
 	for range 2 {
 		if s, ok := filecache.GetMemory(kind, key, decode); !ok || s != "first" || calls != 1 {
 			t.Fatalf("memory hit = %q, %t with %d decodes", s, ok, calls)
 		}
+	}
+	if err := persist(); err != nil {
+		t.Fatal(err)
 	}
 	if s, err := filecache.Get(kind, key, decode); err != nil || s != "first" || calls != 1 {
 		t.Fatalf("Get after memory hit = %q, %v with %d decodes", s, err, calls)

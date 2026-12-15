@@ -556,8 +556,8 @@ func (an *analysisNode) runCached(ctx context.Context, key file.Hash) (*analyzeS
 	// We now consult a global cache of promised results. If nothing material has
 	// changed, we'll make a hit in the shared cache.
 
-	if root, ok := an.sharedAnalysisFolder(); ok {
-		return an.runShared(ctx, key, root)
+	if sharing.enabled.Load() {
+		return an.runShared(ctx, key)
 	}
 
 	// Access the cache. The returned summary is shared (via memCache or
@@ -570,11 +570,7 @@ func (an *analysisNode) runCached(ctx context.Context, key file.Hash) (*analyzeS
 	}
 
 	// Cache miss: do the work.
-	// An edit can invalidate a request while another client needs the
-	// identical dependency summary. Only share the analysis result under
-	// its existing key. Syntax and imports stay in the original batch.
-	track := sharing.enabled.Load() && !an.ph.shareable && len(an.preds) > 0
-	return inFlightAnalyses.getWithDemand(ctx, key, track, func(ctx context.Context) (*analyzeSummary, error) {
+	return inFlightAnalyses.get(ctx, key, func(ctx context.Context) (*analyzeSummary, error) {
 		summary, err := an.run(ctx)
 		if err != nil {
 			return nil, err
