@@ -77,6 +77,7 @@ func New(store *memoize.Store) *Cache {
 		id:         strconv.FormatInt(index, 10),
 		store:      store,
 		memoizedFS: newMemoizedFS(),
+		symbols:    newFileSymbols(),
 		modCache: &sharedModCache{
 			caches: make(map[string]*imports.DirInfoCache),
 			timers: make(map[string]*refreshTimer),
@@ -93,6 +94,9 @@ type Cache struct {
 	// in its parse cache. Always evict the last reference, even if the
 	// caller supplied a store with a different retention policy.
 	diskParses memoize.Store
+
+	// Only shared sessions use this cache of immutable, file-relative symbols.
+	symbols *fileSymbols
 
 	// store holds cached calculations.
 	//

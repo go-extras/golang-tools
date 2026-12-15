@@ -21,6 +21,7 @@ import (
 	"golang.org/x/tools/gopls/internal/filecache"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/bug"
+	"golang.org/x/tools/gopls/internal/util/lru"
 	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 )
@@ -67,6 +68,10 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 				return err
 			}
 
+			if pc := s.view.parseCache; shared && pc.symbols != nil {
+				res[i], err = pc.symbols.forPackage(ctx, pc, fhs)
+				return err
+			}
 			if pkg, ok := filecache.GetOrFatal(symbolsKind, key, symbols.Decode); ok {
 				res[i] = pkg
 				return nil
@@ -158,6 +163,76 @@ func (c *parseCache) symbolPackage(ctx context.Context, fhs []file.Handle) (*sym
 		return nil, err
 	}
 	return pkg, nil
+}
+
+// A symbol table contains only names, kinds and physical ranges within one
+// file. Separate the table from the URI so that identical disk files in
+// different worktrees can use the same result. A package key includes all
+// those URIs, and a cold search otherwise queues thousands of cache reads
+// behind export data and diagnostics. Do not retain source bytes or syntax.
+type fileSymbols struct {
+	recent  *lru.Cache[file.Hash, []symbols.Symbol]
+	pending *futureCache[file.Hash, []symbols.Symbol]
+}
+
+func newFileSymbols() *fileSymbols {
+	return &fileSymbols{
+		recent:  lru.New[file.Hash, []symbols.Symbol](32 << 20),
+		pending: newFutureCache[file.Hash, []symbols.Symbol](false),
+	}
+}
+
+func (s *fileSymbols) forPackage(ctx context.Context, pc *parseCache, files []file.Handle) (*symbols.Package, error) {
+	pkg := &symbols.Package{
+		Files:   make([]protocol.DocumentURI, len(files)),
+		Symbols: make([][]symbols.Symbol, len(files)),
+	}
+	for i, fh := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		table, err := s.lookup(ctx, pc, fh)
+		if err != nil {
+			return nil, err
+		}
+		pkg.Files[i], pkg.Symbols[i] = fh.URI(), table
+	}
+	return pkg, ctx.Err()
+}
+
+func (s *fileSymbols) lookup(ctx context.Context, pc *parseCache, fh file.Handle) ([]symbols.Symbol, error) {
+	compute := func(ctx context.Context) ([]symbols.Symbol, error) {
+		pkg, err := pc.symbolPackage(ctx, []file.Handle{fh})
+		if err != nil {
+			return nil, err
+		}
+		return pkg.Symbols[0], nil
+	}
+	// Keep overlays session-local. A failed disk read can have the same
+	// hash as a successful read of an empty file.
+	disk, ok := fh.(*diskFile)
+	if !ok || disk.err != nil {
+		return compute(ctx)
+	}
+	if table, ok := s.recent.Get(disk.hash); ok {
+		return table, nil
+	}
+	return s.pending.get(ctx, disk.hash, func(ctx context.Context) ([]symbols.Symbol, error) {
+		if table, ok := s.recent.Get(disk.hash); ok {
+			return table, nil
+		}
+		table, err := compute(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Charge the key and cache entry even for files with no declarations.
+		size := 192 + cap(table)*40
+		for _, sym := range table {
+			size += len(sym.Name)
+		}
+		s.recent.Set(disk.hash, table, size)
+		return table, nil
+	})
 }
 
 func symbolKey(ctx context.Context, mp *metadata.Package, fs file.Source) (file.Hash, []file.Handle, error) {

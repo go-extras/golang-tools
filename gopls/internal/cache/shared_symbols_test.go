@@ -6,6 +6,7 @@ import (
 	"errors"
 	"go/token"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -18,6 +19,74 @@ import (
 type symbolFileCounter struct {
 	file.Handle
 	reads atomic.Int64
+}
+
+func TestSharedFileSymbols(t *testing.T) {
+	defer SetSharing(SharingEnabled())
+	SetSharing(true)
+	ctx := t.Context()
+	cache := New(nil)
+	a, b := NewSession(ctx, cache), NewSession(ctx, cache)
+	defer a.Shutdown(ctx)
+	defer b.Shutdown(ctx)
+
+	saved := func(uri protocol.DocumentURI, src string) *diskFile {
+		data := []byte(src)
+		return &diskFile{uri: uri, content: data, hash: file.HashOf(data)}
+	}
+	const src = "package p\r\n//line other.go:200\r\n/* 🐝 */ type Original struct{ Field int }\r\n"
+	left := saved("file:///left/p.go", src)
+	right := saved("file:///right/p.go", src)
+	// Drive the snapshot API with two independent metadata graphs. Only
+	// declarations are shared. Each occurrence has its own file URI.
+	snapshot := func(s *Session, fh file.Handle) *Snapshot {
+		m := &metadata.Package{ID: "p", PkgPath: "p", GoFiles: []protocol.DocumentURI{fh.URI()}}
+		files := newFileMap()
+		t.Cleanup(files.destroy)
+		files.set(fh.URI(), fh)
+		return &Snapshot{view: &View{parseCache: s.parseCache},
+			meta: &metadata.Graph{Packages: map[PackageID]*metadata.Package{m.ID: m}}, files: files}
+	}
+	first, second := snapshot(a, left), snapshot(b, right)
+	before := GetSharingStats().Parses
+	var wg sync.WaitGroup
+	for range 8 {
+		for s, fh := range map[*Snapshot]*diskFile{first: left, second: right} {
+			wg.Go(func() {
+				pkgs, err := s.Symbols(ctx, "p")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				pkg := pkgs[0]
+				if pkg.Files[0] != fh.uri || len(pkg.Symbols[0]) != 2 || pkg.Symbols[0][0].Name != "Original" {
+					t.Errorf("wrong symbols for %s: %v", fh.uri, pkg)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	if n := GetSharingStats().Parses - before; n != 1 {
+		t.Fatalf("parsed one file %d times", n)
+	}
+	changed := saved(right.uri, "package p\nvar Later int")
+	edited := &overlay{uri: left.uri, content: changed.content, hash: changed.hash}
+	broken := saved(left.uri, "package p\nfunc Broken(")
+	for _, fh := range []file.Handle{edited, changed, left, broken, right} {
+		got, err := snapshot(a, fh).Symbols(ctx, "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := a.parseCache.symbolPackage(ctx, []file.Handle{fh})
+		if err != nil || !bytes.Equal(got[0].Encode(), want.Encode()) {
+			t.Fatalf("symbols for %s = %v, want %v (%v)", fh.URI(), got, want, err)
+		}
+	}
+	unreadable := *left
+	unreadable.err = errors.New("unreadable")
+	if _, err := snapshot(a, &unreadable).Symbols(ctx, "p"); !errors.Is(err, unreadable.err) {
+		t.Fatalf("failed read reused cached symbols: %v", err)
+	}
 }
 
 func (h *symbolFileCounter) Identity() file.Identity {
