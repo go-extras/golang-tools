@@ -13,6 +13,7 @@ import (
 	"go/token"
 	"math/bits"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -419,6 +420,15 @@ func (c *parseCache) parseFiles(ctx context.Context, fset *token.FileSet, mode p
 	for _, pgf := range pgfs {
 		if pgf == nil {
 			continue
+		}
+		// A type check reusing imports can clone a FileSet containing a
+		// relocated copy of this parse. Restore the original token.File
+		// when its positions have come back to this checkout. The global
+		// allocator never assigns this range to another parse.
+		if existing := fset.File(token.Pos(pgf.Tok.Base())); existing != nil && existing != pgf.Tok &&
+			existing.Base() == pgf.Tok.Base() && existing.Size() == pgf.Tok.Size() &&
+			existing.Name() == pgf.Tok.Name() && slices.Equal(existing.Lines(), pgf.Tok.Lines()) {
+			fset.RemoveFile(existing)
 		}
 		tokenFiles = append(tokenFiles, pgf.Tok)
 	}
