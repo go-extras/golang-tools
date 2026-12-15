@@ -26,6 +26,30 @@ import (
 	"golang.org/x/tools/internal/testenv"
 )
 
+func TestGetMemory(t *testing.T) {
+	key := uniqueKey()
+	const kind = "TestGetMemory"
+	calls := 0
+	decode := func(data []byte) string { calls++; return string(data) }
+	if _, ok := filecache.GetMemory(kind, key, decode); ok || calls != 0 {
+		t.Fatal("decoded a missing value")
+	}
+	if err := filecache.Set(kind, key, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if s, ok := filecache.GetMemory(kind, key, decode); !ok || s != "first" || calls != 1 {
+			t.Fatalf("memory hit = %q, %t with %d decodes", s, ok, calls)
+		}
+	}
+	if s, err := filecache.Get(kind, key, decode); err != nil || s != "first" || calls != 1 {
+		t.Fatalf("Get after memory hit = %q, %v with %d decodes", s, err, calls)
+	}
+	if _, ok := filecache.GetMemory("different", key, decode); ok {
+		t.Fatal("cache hit for a different kind")
+	}
+}
+
 func TestBasics(t *testing.T) {
 	const kind = "TestBasics"
 	key := uniqueKey() // never used before

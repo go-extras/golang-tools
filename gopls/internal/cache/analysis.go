@@ -186,6 +186,7 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	// we can analyze each node with exactly one set of analyzers.
 	nodes := make(map[PackageID]*analysisNode)
 	var leaves []*analysisNode // nodes with no unfinished successors
+	var available int64
 	var makeNode func(from *analysisNode, id PackageID) (*analysisNode, error)
 	makeNode = func(from *analysisNode, id PackageID) (*analysisNode, error) {
 		an, ok := nodes[id]
@@ -215,25 +216,30 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 
 			// -- recursion --
 
-			// Build subgraphs for dependencies.
-			an.succs = make(map[PackageID]*analysisNode, len(ph.mp.DepsByPkgPath))
-			for _, depID := range ph.mp.DepsByPkgPath {
-				dep, err := makeNode(an, depID)
-				if err != nil {
-					return nil, err
+			// A resident result already includes all the facts a direct
+			// importer needs. Keep it alive for this batch so cache eviction
+			// cannot turn a pruned node into a miss during execution.
+			_, root := pkgs[id]
+			if summary := s.residentSummary(an, root); summary != nil {
+				an.compiles, an.actions = summary.Compiles, summary.Actions
+				sharing.analysisHits.Add(1)
+				available++
+			} else {
+				an.succs = make(map[PackageID]*analysisNode, len(ph.mp.DepsByPkgPath))
+				for _, depID := range ph.mp.DepsByPkgPath {
+					dep, err := makeNode(an, depID)
+					if err != nil {
+						return nil, err
+					}
+					an.succs[depID] = dep
 				}
-				an.succs[depID] = dep
-			}
-
-			// -- postorder --
-
-			// Add leaf nodes (no successors) directly to queue.
-			if len(an.succs) == 0 {
-				leaves = append(leaves, an)
+				if an.unfinishedSuccs.Load() == 0 {
+					leaves = append(leaves, an)
+				}
 			}
 		}
 		// Add edge from predecessor.
-		if from != nil {
+		if from != nil && an.actions == nil {
 			from.unfinishedSuccs.Add(+1) // incref
 			an.preds = append(an.preds, from)
 		}
@@ -314,6 +320,7 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	// group to make progress: deadlock.
 	limiter := make(chan unit, runtime.GOMAXPROCS(0))
 	var completed atomic.Int64
+	completed.Store(available)
 
 	var enqueue func(*analysisNode)
 	enqueue = func(an *analysisNode) {
@@ -379,6 +386,9 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	}
 	if err := g.Wait(); err != nil {
 		return nil, err // cancelled, or failed to produce a package
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Inv: all root nodes now have a summary.
@@ -446,11 +456,8 @@ func (an *analysisNode) decrefPreds() {
 // represents a batch of analysis work done at once using a single
 // realm of token.Pos or types.Object values.
 //
-// A complete DAG is created anew for each batch of analysis;
-// subgraphs are not reused over time.
-// TODO(rfindley): with cached keys we can typically avoid building the full
-// DAG, so as an optimization we should rewrite this using a top-down
-// traversal, rather than bottom-up.
+// Each batch builds a new DAG. A cached summary can terminate a branch
+// during the top-down traversal. Only unfinished nodes need scheduling.
 //
 // Each node's run method is called in parallel postorder. On success,
 // its summary field is populated, either from the cache (hit), or by

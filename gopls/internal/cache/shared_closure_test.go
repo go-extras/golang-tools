@@ -131,6 +131,29 @@ func TestSharedAnalysisAfterSavedEdits(t *testing.T) {
 	baseline := analyze(original, "original", "int", nil, "api", "base", "bridge", "client", "side")
 	session, sibling := open()
 	same := analyze(sibling, "sibling", "int", baseline)
+	// Each warm root already has its complete summary. None of its
+	// dependencies should need a separate lookup, even when requested
+	// roots import one another. The first call has no fact-only keys.
+	for _, ids := range [][]string{{"client"}, {"client", "bridge"}, {"bridge", "side"}} {
+		snap, release, err := sibling.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := make(map[PackageID]*metadata.Package)
+		for _, name := range ids {
+			id := PackageID(module + "/" + name)
+			roots[id] = snap.Metadata(id)
+		}
+		before := GetSharingStats()
+		diags, err := snap.Analyze(ctx, roots, nil)
+		after := GetSharingStats()
+		release()
+		if err != nil || len(diags) != 0 || after.AnalysisRuns != before.AnalysisRuns ||
+			after.AnalysisHits-before.AnalysisHits != int64(len(ids)) {
+			t.Fatalf("warm roots %v: got %d checks, %d hits, diagnostics %v, error %v",
+				ids, after.AnalysisRuns-before.AnalysisRuns, after.AnalysisHits-before.AnalysisHits, diags, err)
+		}
+	}
 	path := filepath.Join(sibling.folder.Dir.Path(), "api", "api.go")
 	save := func(source string) {
 		t.Helper()

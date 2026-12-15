@@ -120,6 +120,23 @@ func Bytes(data []byte) []byte { return data }
 // The returned value may be shared with other callers and must not be
 // mutated.
 func Get[T any](kind string, key [32]byte, decode func([]byte) T) (T, error) {
+	if v, ok := GetMemory(kind, key, decode); ok {
+		return v, nil
+	}
+	data, err := get(kind, key)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	result := decode(data)
+	memCache.Set(memKey{kind, key}, result, len(data))
+	return result, nil
+}
+
+// GetMemory is the memory-only part of [Get]. Callers walking dependency
+// graphs can stop at an available summary without serializing disk I/O.
+// The same decoded type and immutability rules apply as for Get.
+func GetMemory[T any](kind string, key [32]byte, decode func([]byte) T) (T, bool) {
 	var zero T
 	mk := memKey{kind, key}
 
@@ -129,7 +146,7 @@ func Get[T any](kind string, key [32]byte, decode func([]byte) T) (T, error) {
 	var data []byte
 	if v, ok := memCache.Get(mk); ok {
 		if t, ok := v.(T); ok {
-			return t, nil
+			return t, true
 		}
 		// Set stores the encoded bytes, so a hit may hold []byte rather
 		// than T until the first Get decodes and upgrades the entry.
@@ -142,15 +159,12 @@ func Get[T any](kind string, key [32]byte, decode func([]byte) T) (T, error) {
 			panic(fmt.Sprintf("filecache: kind %q used with multiple decoded types (got %T, want %T)", kind, v, zero))
 		}
 	} else {
-		var err error
-		if data, err = get(kind, key); err != nil {
-			return zero, err
-		}
+		return zero, false
 	}
 
 	result := decode(data)
 	memCache.Set(mk, result, len(data))
-	return result, nil
+	return result, true
 }
 
 // GetOrFatal retrieves from the cache like [Get], but if it

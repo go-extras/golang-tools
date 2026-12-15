@@ -75,6 +75,34 @@ func (an *analysisNode) writeClosure(w io.Writer) {
 	fmt.Fprintf(w, "package closure: %x\n", an.ph.sharedKey)
 }
 
+// residentSummary requires both a valid key from this snapshot and the
+// immutable value for that key. Cloning a snapshot drops both analysis keys
+// for each affected package and reverse dependency. The sets of analyzers
+// run on a requested root and on a dependency have distinct keys.
+func (s *Snapshot) residentSummary(an *analysisNode, root bool) *analyzeSummary {
+	if !sharing.enabled.Load() {
+		return nil
+	}
+	s.mu.Lock()
+	keys := s.factyAnalysisKeys
+	if root {
+		keys = s.fullAnalysisKeys
+	}
+	key, found := keys.Get(an.ph.mp.ID)
+	s.mu.Unlock()
+	if !found {
+		return nil
+	}
+	if folder, shared := an.sharedAnalysisFolder(); shared {
+		if summary, ok := filecache.GetMemory("analysis-shared", key, analyzeSummaryCodec.Decode); ok {
+			return relocateSummary(summary, sharedAnalysisRoot, folder)
+		}
+		return nil
+	}
+	summary, _ := filecache.GetMemory("analysis", key, analyzeSummaryCodec.Decode)
+	return summary
+}
+
 // runShared is runCached for a package whose results are shared. Callers
 // that join a run in progress receive it under their own folder.
 func (an *analysisNode) runShared(ctx context.Context, key file.Hash, root protocol.DocumentURI) (*analyzeSummary, error) {
