@@ -500,7 +500,7 @@ func storePackageResults(ctx context.Context, ph *packageHandle, p *Package, enc
 	diagKind, diagKey := diagnosticsKind, ph.key
 	shared := ph.shareable && sharing.enabled.Load()
 	if shared && len(p.pkg.parseErrors) == 0 && len(p.pkg.typeErrors) == 0 && len(p.pkg.diagnostics) == 0 {
-		diagKind, diagKey = sharedCleanKind, ph.sharedKey
+		diagKind, diagKey = sharedCleanKind, ph.sharedResultKey
 	}
 
 	// The batch that checked the package publishes all shared results.
@@ -1011,6 +1011,10 @@ type packageHandle struct {
 	// sharedKey identifies the package and all its dependencies
 	// independently of the worktree; see shared.go.
 	sharedKey file.Hash
+	// sharedResultKey is the worktree-relative counterpart of key.
+	// Only use it where an ordinary batch would use key for a serialized
+	// result. A live package still needs the entire closure in sharedKey.
+	sharedResultKey file.Hash
 
 	// pkgData caches data derived from type checking the package.
 	// This data is set during [Snapshot.forEachPackage], and may be partially
@@ -1448,6 +1452,18 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 			reachablePaths[i] = string(dh.ph.mp.PkgPath)
 		}
 		depHasher.Sum(ph.key[:0])
+		if ph.shareable {
+			// Project the same reachable inputs into relative paths. For
+			// dependencies outside the checkout sharedLocalKey already
+			// includes their absolute paths. Include the compiled file
+			// order, as serialized indexes use file numbers.
+			depHasher.Reset()
+			depHasher.Write(ph.sharedLocalKey[:])
+			for _, dh := range reachableNodes {
+				depHasher.Write(dh.ph.sharedLocalKey[:])
+			}
+			depHasher.Sum(ph.sharedResultKey[:0])
+		}
 		ph.reachable = bloom.NewFilter(reachablePaths)
 		ph.state = validKey
 		keyChanged = ph.key != prevKey

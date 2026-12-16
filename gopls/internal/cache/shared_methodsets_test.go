@@ -39,6 +39,7 @@ func TestMethodSetsReuseSiblingIndexWithoutSyntax(t *testing.T) {
 			t.Fatal("package was not shareable")
 		}
 		h.key, h.sharedKey = localPackageKey(inputs), sharedPackageKey(local, nil)
+		h.sharedResultKey = h.sharedKey
 		return sharedTestSnapshot(t, cache, h, nil), h
 	}
 	first, origin := build(method)

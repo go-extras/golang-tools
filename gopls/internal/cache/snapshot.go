@@ -604,7 +604,7 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 		// Equivalent worktrees can reuse a clean parse and type check.
 		// Load diagnostics still come from this snapshot's own metadata.
 		if ph.shareable && sharing.enabled.Load() {
-			if diags, ok := filecache.GetOrFatal(sharedCleanKind, ph.sharedKey, decodeDiagnostics); ok && len(diags) == 0 {
+			if diags, ok := filecache.GetOrFatal(sharedCleanKind, ph.sharedResultKey, decodeDiagnostics); ok && len(diags) == 0 {
 				collect(ph.loadDiagnostics)
 				return false
 			}
@@ -627,7 +627,7 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 // compiled file numbers. The shared key covers their order and content.
 func indexCacheKey(ph *packageHandle, local, shared string) (string, file.Hash) {
 	if ph.shareable && sharing.enabled.Load() {
-		return shared, ph.sharedKey
+		return shared, ph.sharedResultKey
 	}
 	return local, ph.key
 }

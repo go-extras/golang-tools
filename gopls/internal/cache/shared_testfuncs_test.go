@@ -40,6 +40,7 @@ func TestSharedTestDiscoveryAfterEviction(t *testing.T) {
 		}
 		h.key = localPackageKey(inputs)
 		h.sharedKey = sharedPackageKey(local, map[PackageID]*handleNode{dep.mp.ID: {ph: dep}})
+		h.sharedResultKey = h.sharedKey
 		return sharedTestSnapshot(t, cache, h, dep), h
 	}
 

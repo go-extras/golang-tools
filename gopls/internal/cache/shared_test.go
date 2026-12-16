@@ -235,6 +235,7 @@ func sharedTestHandle(t testing.TB, root, uri protocol.DocumentURI, id PackageID
 	return &packageHandle{
 		mp: mp, localInputs: inputs, state: validKey, key: localPackageKey(inputs),
 		shareable: true, shareRoot: root, sharedKey: sharedPackageKey(local, deps),
+		sharedResultKey: sharedPackageKey(local, deps),
 	}
 }
 
@@ -637,6 +638,7 @@ func TestDiagnosticsRespectCompilerLayout(t *testing.T) {
 			t.Fatal("package should be shareable")
 		}
 		ph.sharedKey = sharedPackageKey(local, map[PackageID]*handleNode{"unsafe": {ph: dep}})
+		ph.sharedResultKey = ph.sharedKey
 		return sharedTestSnapshot(t, cache, ph, dep), ph
 	}
 	root := protocol.URIFromPath(t.TempDir())
@@ -786,6 +788,10 @@ func TestBoundPackagePublishesOnlyLocalDiagnostics(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			pkg, origin, sibling := sharedPublicationFixture(t, test.source)
+			// A real leaf has identical core and result keys. Distinguish
+			// them here to catch accidental publication under the core key.
+			origin.sharedResultKey[0] ^= 1
+			sibling.sharedResultKey = origin.sharedResultKey
 			batch := new(typeCheckBatch)
 			bound, err := batch.bindSharedPackage(t.Context(), pkg.pkg.shared, sibling)
 			if err != nil {
@@ -796,10 +802,10 @@ func TestBoundPackagePublishesOnlyLocalDiagnostics(t *testing.T) {
 			if pkg.pkg._xrefs != nil || pkg.pkg._methodsets != nil || pkg.pkg._tests != nil {
 				t.Error("a binding computed indexes before the original batch")
 			}
-			if _, ok := filecache.GetOrFatal(sharedExportKind, sibling.sharedKey, filecache.Bytes); ok {
+			if _, ok := filecache.GetOrFatal(sharedExportKind, sibling.sharedResultKey, filecache.Bytes); ok {
 				t.Error("a binding published a duplicate export")
 			}
-			if _, ok := filecache.GetOrFatal(sharedCleanKind, sibling.sharedKey, decodeDiagnostics); ok {
+			if _, ok := filecache.GetOrFatal(sharedCleanKind, sibling.sharedResultKey, decodeDiagnostics); ok {
 				t.Error("a binding published the shared clean result")
 			}
 			diags, ok := filecache.GetOrFatal(diagnosticsKind, sibling.key, decodeDiagnostics)
@@ -808,11 +814,11 @@ func TestBoundPackagePublishesOnlyLocalDiagnostics(t *testing.T) {
 			}
 			storePackageResults(t.Context(), origin, pkg, &batch.encoder)
 			publish()
-			record, ok := filecache.GetOrFatal(sharedExportKind, sibling.sharedKey, filecache.Bytes)
+			record, ok := filecache.GetOrFatal(sharedExportKind, sibling.sharedResultKey, filecache.Bytes)
 			if !ok || !bytes.HasPrefix(record, []byte(origin.shareRoot.Path()+"\x00")) {
 				t.Error("shared export lost its original checkout")
 			}
-			if _, ok := filecache.GetOrFatal(sharedCleanKind, sibling.sharedKey, decodeDiagnostics); ok == test.broken {
+			if _, ok := filecache.GetOrFatal(sharedCleanKind, sibling.sharedResultKey, decodeDiagnostics); ok == test.broken {
 				t.Errorf("wrong clean result after publication: hit %t", ok)
 			}
 		})

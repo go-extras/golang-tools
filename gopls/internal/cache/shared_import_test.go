@@ -37,20 +37,21 @@ func TestImportUsesSiblingExportAndLocalPositions(t *testing.T) {
 		batch := newTypeCheckBatch(nil, false)
 		batch.addHandles(map[PackageID]*packageHandle{id: {
 			mp: mp, state: validKey, key: localPackageKey(inputs),
-			shareable: true, shareRoot: root, sharedKey: sharedPackageKey(local, nil), localInputs: inputs,
+			shareable: true, shareRoot: root, sharedKey: sharedPackageKey(local, nil),
+			sharedResultKey: sharedPackageKey(local, nil), localInputs: inputs,
 		}})
 		return batch, uri
 	}
 	const source = "package p\n\ntype Export string\n"
 	first, _ := build("first", source)
-	sharedKey := first.getHandle(id).sharedKey
+	resultKey := first.getHandle(id).sharedResultKey
 	if _, err := first.getImportPackage(t.Context(), id); err != nil {
 		t.Fatal(err)
 	}
 	// The importer publishes its export asynchronously.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if _, ok := filecache.GetOrFatal(sharedExportKind, sharedKey, filecache.Bytes); ok {
+		if _, ok := filecache.GetOrFatal(sharedExportKind, resultKey, filecache.Bytes); ok {
 			break
 		}
 		if time.Now().After(deadline) {

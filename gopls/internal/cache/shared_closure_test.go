@@ -18,6 +18,85 @@ import (
 	"golang.org/x/tools/internal/testenv"
 )
 
+func TestSharedResultUsesReachableInputs(t *testing.T) {
+	testenv.NeedsTool(t, "go")
+	t.Setenv("GOPACKAGESDRIVER", "off")
+	t.Setenv("GOWORK", "off")
+	previous := sharing.enabled.Load()
+	SetSharing(true)
+	t.Cleanup(func() { SetSharing(previous) })
+	ctx := t.Context()
+	module := "example.test/m" + rand.Text()
+	client := PackageID(module + "/client")
+	checkout := func(leaf, result string) (*Snapshot, *packageHandle) {
+		t.Helper()
+		root := protocol.URIFromPath(writeFiles(t, map[string]string{
+			"go.mod":           "module " + module + "\ngo 1.22\n",
+			"base/base.go":     "package base\n" + leaf + "\n",
+			"api/api.go":       fmt.Sprintf("package api\nimport %q\nfunc Value() %s { return base.X }\n", module+"/base", result),
+			"client/client.go": fmt.Sprintf("package client\nimport %q\nvar N int = api.Value()\n", module+"/api"),
+		}))
+		session := NewSession(ctx, New(nil))
+		t.Cleanup(func() { session.Shutdown(ctx) })
+		opts := settings.DefaultOptions()
+		env, err := FetchGoEnv(ctx, root, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, snap, release, err := session.NewView(ctx, &Folder{Dir: root, Name: "workspace", Options: opts, Env: *env})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(release)
+		if _, err := snap.WorkspaceMetadata(ctx); err != nil {
+			t.Fatal(err)
+		}
+		handles, err := snap.getPackageHandles(ctx, []PackageID{client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ph := handles[client]
+		if ph == nil || !ph.shareable || ph.sharedResultKey == (file.Hash{}) {
+			t.Fatal("missing shared client result key")
+		}
+		return snap, ph
+	}
+	check := func(s *Snapshot, ph *packageHandle, wantError bool) {
+		t.Helper()
+		got, err := s.PackageDiagnostics(ctx, client)
+		if err != nil || (len(got[ph.mp.CompiledGoFiles[0]]) > 0) != wantError {
+			t.Fatalf("diagnostics: %v, %v, want type error: %v", got, err, wantError)
+		}
+	}
+	a, first := checkout("const X = 1", "int")
+	check(a, first, false)
+	b, second := checkout("const X = 2", "int")
+	if first.sharedResultKey != second.sharedResultKey || first.sharedKey == second.sharedKey || first.key == second.key {
+		t.Fatal("only the relative serialized result should survive a different checkout with an unreachable edit")
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if _, ok := filecache.GetMemory(sharedCleanKind, first.sharedResultKey, decodeDiagnostics); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("clean diagnostics not published")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	before := GetSharingStats()
+	check(b, second, false)
+	if after := GetSharingStats(); after.SyntaxChecks != before.SyntaxChecks || after.SharedBinds != before.SharedBinds {
+		t.Error("rechecked a package after an unreachable edit")
+	}
+	c, third := checkout("type T = int; const X T = 1", "base.T")
+	check(c, third, false)
+	d, fourth := checkout("type T = string; const X T = \"s\"", "base.T")
+	if third.sharedResultKey == fourth.sharedResultKey {
+		t.Fatal("an indirect type alias change preserved the shared result key")
+	}
+	check(d, fourth, true)
+}
+
 // The edited package and its two importers form one branch. The other
 // branch imports the same base package and should keep using its analysis.
 func TestSharedAnalysisAfterSavedEdits(t *testing.T) {
