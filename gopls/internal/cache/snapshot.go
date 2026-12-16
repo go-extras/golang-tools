@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"golang.org/x/tools/go/types/objectpath"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -210,6 +211,10 @@ type Snapshot struct {
 	typeCheckMu sync.Mutex
 	batchRef    int
 	batch       *typeCheckBatch
+
+	// Import-only results can serve another request on this snapshot, as
+	// long as GC has not reclaimed them. Never copy this slot in clone.
+	lastImports weak.Pointer[typeCheckBatch]
 }
 
 var _ memoize.RefCounted = (*Snapshot)(nil) // snapshots are reference-counted

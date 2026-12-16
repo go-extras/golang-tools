@@ -16,6 +16,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"math/bits"
 	"regexp"
 	"runtime"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"golang.org/x/mod/module"
 	"golang.org/x/sync/errgroup"
@@ -71,6 +73,10 @@ type typeCheckBatch struct {
 	// identity. Propagate it to importers even when go/types recovers
 	// enough to supply a partial package to this request.
 	importFailures sync.Map // PackageID -> error
+
+	previousImports weak.Pointer[typeCheckBatch]
+	startImports    sync.Once
+	importFailed    atomic.Bool
 
 	// Shared cores outlive this batch. Publish completion through a separate
 	// flag so they don't keep the batch or its package handles alive.
@@ -251,6 +257,9 @@ func (s *Snapshot) acquireTypeChecking() (*typeCheckBatch, func()) {
 	if s.batch == nil {
 		assert(s.batchRef == 0, "miscounted type checking")
 		s.batch = newTypeCheckBatch(s.view.parseCache, s.view.typ == GoPackagesDriverView)
+		if bits.UintSize == 64 && sharing.enabled.Load() {
+			s.batch.previousImports = s.lastImports
+		}
 	}
 	s.batchRef++
 
@@ -261,6 +270,14 @@ func (s *Snapshot) acquireTypeChecking() (*typeCheckBatch, func()) {
 		s.batchRef--
 		if s.batchRef == 0 {
 			s.batch.complete.Store(true)
+			// Only the last user can pass on a finished import graph.
+			// A batch served entirely from caches leaves the slot alone.
+			if b := s.batch; bits.UintSize == 64 && sharing.enabled.Load() && len(b.importPackages.cache) > 0 {
+				s.lastImports = weak.Pointer[typeCheckBatch]{}
+				if !b.importFailed.Load() {
+					s.lastImports = weak.Make(b)
+				}
+			}
 			s.batch = nil
 		}
 	}
@@ -360,6 +377,30 @@ func (b *typeCheckBatch) importFor(ctx context.Context, parent, id PackageID) (*
 	return pkg, err
 }
 
+// reuseImports transfers the entire import graph between successive batches
+// on one immutable snapshot. Selecting packages individually could mix two
+// instances of a named type. The snapshot only adds metadata for new IDs,
+// so existing IDs have the same meaning as in overlapping requests.
+//
+// Only the first import pays for copying positions. Imports use the upper
+// range of the file set on 64-bit systems. Keep syntax positions, handles,
+// pending checks and the completed file set itself private to each batch.
+func (b *typeCheckBatch) reuseImports() {
+	previous := b.previousImports.Value()
+	if previous == nil {
+		return
+	}
+	var files []*token.File
+	previous.fset.Iterate(func(f *token.File) bool {
+		if f.Base() >= reservedForParsing {
+			files = append(files, f)
+		}
+		return true
+	})
+	b.fset.AddExistingFiles(files...)
+	b.importPackages = previous.importPackages
+}
+
 // getImportPackage returns the *types.Package to use for importing the
 // package referenced by id.
 //
@@ -367,7 +408,8 @@ func (b *typeCheckBatch) importFor(ctx context.Context, parent, id PackageID) (*
 // where id is in the set of requested IDs), a package loaded from export data,
 // or a package type-checked for import only.
 func (b *typeCheckBatch) getImportPackage(ctx context.Context, id PackageID) (pkg *types.Package, err error) {
-	return b.importPackages.get(ctx, id, func(ctx context.Context) (*types.Package, error) {
+	b.startImports.Do(b.reuseImports)
+	pkg, err = b.importPackages.get(ctx, id, func(ctx context.Context) (*types.Package, error) {
 		ph := b.getHandle(id)
 
 		// "unsafe" cannot be imported or type-checked.
@@ -389,6 +431,11 @@ func (b *typeCheckBatch) getImportPackage(ctx context.Context, id PackageID) (pk
 		// No cached export data (or hit error): type-check as fast as possible.
 		return b.checkPackageForImport(ctx, ph)
 	})
+	if err != nil {
+		// A transient read or decode failure must not survive this batch.
+		b.importFailed.Store(true)
+	}
+	return pkg, err
 }
 
 // handleSyntaxPackage handles one package from the ids slice.
