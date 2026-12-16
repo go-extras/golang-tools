@@ -12,6 +12,8 @@ import (
 	"go/parser"
 	"go/token"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"weak"
@@ -23,6 +25,7 @@ import (
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/filecache"
 	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/util/lru"
 	"golang.org/x/tools/internal/collection/set"
@@ -33,6 +36,62 @@ import (
 // fixes which files belong to a package. Borrow a live result without
 // extending its lifetime beyond the file cache and active queries.
 type snapshotSymbols map[*metadata.Package]weak.Pointer[symbols.Package]
+
+type symbolSearchKey struct {
+	query   string
+	matcher settings.SymbolMatcher
+	style   settings.SymbolStyle
+}
+
+type symbolSearchCache = lru.Cache[symbolSearchKey, []protocol.SymbolInformation]
+
+// Keep only a small working set of recent searches per snapshot. Charge
+// the query, fixed records and all variable-length data, even for misses.
+const symbolSearchBudget = 256 << 10
+
+// SearchSymbols memoizes unfiltered searches of a single snapshot. Load
+// metadata first, just as a fresh workspace search would. A concurrent load
+// detaches the cache, so a slow search cannot repopulate the next generation.
+func (s *Snapshot) SearchSymbols(ctx context.Context, query string, matcher settings.SymbolMatcher, style settings.SymbolStyle, search func() ([]protocol.SymbolInformation, error)) ([]protocol.SymbolInformation, error) {
+	if err := s.awaitLoaded(ctx); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if !s.initialized || s.initialErr != nil {
+		s.mu.Unlock()
+		return search()
+	}
+	if s.symbolSearches == nil {
+		s.symbolSearches = lru.New[symbolSearchKey, []protocol.SymbolInformation](symbolSearchBudget)
+	}
+	mem := s.symbolSearches
+	s.mu.Unlock()
+
+	key := symbolSearchKey{query, matcher, style}
+	if res, ok := mem.Get(key); ok {
+		return cloneSymbolResults(res), nil
+	}
+	res, err := search()
+	if err == nil && ctx.Err() == nil {
+		cost := 192 + len(query)
+		for _, sym := range res {
+			cost += 128 + len(sym.Name) + len(sym.Location.URI) + len(sym.ContainerName) + 8*len(sym.Tags)
+		}
+		if cost <= symbolSearchBudget {
+			key.query = strings.Clone(query)
+			mem.Set(key, cloneSymbolResults(res), cost)
+		}
+	}
+	return res, err
+}
+
+func cloneSymbolResults(res []protocol.SymbolInformation) []protocol.SymbolInformation {
+	dup := slices.Clone(res)
+	for i := range dup {
+		dup[i].Tags = slices.Clone(dup[i].Tags)
+	}
+	return dup
+}
 
 // Only the embedded engine opts into verified source list handoffs. Its
 // initial file reads can populate the bounded symbol index for both views.

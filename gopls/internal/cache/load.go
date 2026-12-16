@@ -302,6 +302,7 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	workspacePackages := computeWorkspacePackagesLocked(ctx, s, meta)
 	s.meta = meta
 	s.workspacePackages = workspacePackages
+	s.symbolSearches = nil
 	if !s.initialized && s.sequenceID == 0 && s.view.typ == GoModView {
 		s.initialModule = cleanModuleLoad(s.view.root.Path(), scopes, pkgs)
 		s.initialSources = s.initialModule && allSourceLists(pkgs)

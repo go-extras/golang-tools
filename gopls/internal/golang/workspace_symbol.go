@@ -80,6 +80,13 @@ func WorkspaceSymbols(ctx context.Context, snapshots []*cache.Snapshot, query st
 		return nil, nil
 	}
 
+	// A caller-supplied predicate may depend on mutable state. Searches
+	// across views also depend on the ordering of overlapping packages.
+	if len(snapshots) == 1 && opts.Filter == nil && cache.SharingEnabled() {
+		return snapshots[0].SearchSymbols(ctx, query, opts.Matcher, opts.Style, func() ([]protocol.SymbolInformation, error) {
+			return collectSymbols(ctx, snapshots, query, opts)
+		})
+	}
 	return collectSymbols(ctx, snapshots, query, opts)
 }
 

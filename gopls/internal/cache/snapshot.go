@@ -138,6 +138,10 @@ type Snapshot struct {
 	// for different file contents, including unsaved edits.
 	symbols snapshotSymbols
 
+	// Searches include workspace membership and ranking. A metadata load
+	// drops this table even when the file contents did not change.
+	symbolSearches *symbolSearchCache
+
 	// packages maps a packageKey to a *packageHandle.
 	// It may be invalidated when a file's content changes.
 	//
