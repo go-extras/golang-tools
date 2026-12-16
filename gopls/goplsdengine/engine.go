@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os/exec"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -15,8 +16,15 @@ import (
 	"golang.org/x/tools/gopls/internal/lsprpc"
 	goplsmcp "golang.org/x/tools/gopls/internal/mcp"
 	"golang.org/x/tools/gopls/internal/settings"
+	"golang.org/x/tools/internal/gocommand"
 	"golang.org/x/tools/internal/jsonrpc2"
 )
+
+// SetGoCommandStarter configures how the embedded engine starts Go SDK
+// commands. A nil hook restores os/exec for subsequent commands.
+func SetGoCommandStarter(start func(*exec.Cmd) (func() error, error)) {
+	gocommand.SetCommandStarter(start)
+}
 
 // SetLog directs the core's own log to w instead of the process's standard
 // error. The setting is process-wide. Messages addressed to a client, such
