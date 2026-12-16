@@ -88,6 +88,13 @@ func (e *Engine) ServeLSP(ctx context.Context, conn net.Conn) error {
 	return e.server.ServeStream(ctx, jsonrpc2.NewConn(jsonrpc2.NewHeaderStream(conn)))
 }
 
+// ServeKeeper serves the broker's private saved-file connection. The broker
+// waits for the initial workspace load but never consumes push diagnostics on
+// this connection. Editors must use ServeLSP, even if they also use MCP.
+func (e *Engine) ServeKeeper(ctx context.Context, conn net.Conn) error {
+	return e.server.ServeKeeper(ctx, jsonrpc2.NewConn(jsonrpc2.NewHeaderStream(conn)))
+}
+
 // MCPServer returns a server for the native MCP tools of the LSP session
 // with the given ID, as gopls/handshake reports it on that session's
 // connection. It returns nil if the engine is not serving that session.

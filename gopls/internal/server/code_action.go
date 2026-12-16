@@ -305,6 +305,16 @@ func (s *server) codeActionsMatchingDiagnostics(ctx context.Context, uri protoco
 		}
 	}
 
+	// Unbundled fixes are looked up in the diagnostic cache populated by
+	// the initial push. A saved-file keeper defers that work until a request
+	// actually needs it. Use the same snapshot and the full diagnostic path.
+	if len(unbundled) > 0 && s.deferInitialDiagnostics(snapshot) {
+		diagnostics, err := s.diagnose(ctx, snapshot, false)
+		if err != nil {
+			return nil, err
+		}
+		s.updateDiagnostics(ctx, snapshot, diagnostics, true)
+	}
 	for _, pd := range unbundled {
 		for _, sd := range s.findMatchingDiagnostics(uri, pd) {
 			diagActions, err := codeActionsForDiagnostic(ctx, snapshot, sd, &pd, enabled)
@@ -315,6 +325,10 @@ func (s *server) codeActionsMatchingDiagnostics(ctx context.Context, uri protoco
 		}
 	}
 	return actions, nil
+}
+
+func (s *server) deferInitialDiagnostics(snapshot *cache.Snapshot) bool {
+	return s.keeper && snapshot.CleanInitialSources() && len(snapshot.Overlays()) == 0
 }
 
 func codeActionsForDiagnostic(ctx context.Context, snapshot *cache.Snapshot, sd *cache.Diagnostic, pd *protocol.Diagnostic, enabled func(protocol.CodeActionKind) bool) ([]protocol.CodeAction, error) {

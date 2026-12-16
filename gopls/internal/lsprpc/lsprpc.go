@@ -86,12 +86,26 @@ func (s *StreamServer) SetSessionExitFunc(f func(id string)) {
 // ServeStream implements the jsonrpc2.StreamServer interface, by handling
 // incoming streams using a new lsp server.
 func (s *StreamServer) ServeStream(ctx context.Context, conn jsonrpc2.Conn) error {
+	return s.serveStream(ctx, conn, false)
+}
+
+// ServeKeeper accepts only an in-process saved-file keeper. Client identity
+// and initialization options cannot turn an editor into a keeper.
+func (s *StreamServer) ServeKeeper(ctx context.Context, conn jsonrpc2.Conn) error {
+	return s.serveStream(ctx, conn, true)
+}
+
+func (s *StreamServer) serveStream(ctx context.Context, conn jsonrpc2.Conn, keeper bool) error {
 	client := protocol.ClientDispatcher(conn)
 	session := cache.NewSession(ctx, s.cache)
 	svr := s.serverForTest
 	if svr == nil {
 		options := settings.DefaultOptions(s.optionsOverrides)
-		svr = server.New(session, client, options)
+		if keeper {
+			svr = server.NewKeeper(session, client, options)
+		} else {
+			svr = server.New(session, client, options)
+		}
 		if instance := debug.GetInstance(ctx); instance != nil {
 			instance.AddService(svr, session)
 		}

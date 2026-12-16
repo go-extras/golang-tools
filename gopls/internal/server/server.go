@@ -41,6 +41,15 @@ import (
 // New creates an LSP server and binds it to handle incoming client
 // messages on the supplied stream.
 func New(session *cache.Session, client protocol.ClientCloser, options *settings.Options) protocol.Server {
+	return newServer(session, client, options, false)
+}
+
+// NewKeeper binds a private connection that reads diagnostics through MCP.
+func NewKeeper(session *cache.Session, client protocol.ClientCloser, options *settings.Options) protocol.Server {
+	return newServer(session, client, options, true)
+}
+
+func newServer(session *cache.Session, client protocol.ClientCloser, options *settings.Options, keeper bool) protocol.Server {
 	// If this assignment fails to compile after a protocol
 	// upgrade, it means that one or more new methods need new
 	// stub declarations in unimplemented.go.
@@ -50,6 +59,7 @@ func New(session *cache.Session, client protocol.ClientCloser, options *settings
 		changedFiles:        make(set.Set[protocol.DocumentURI]),
 		session:             session,
 		client:              client,
+		keeper:              keeper,
 		diagnosticsGate:     newDiagnosticsGate(cache.SharingEnabled()),
 		progress:            progress.NewTracker(client),
 		options:             options,
@@ -92,6 +102,7 @@ func (s serverState) String() string {
 // to accept(2), not to listen(2) as the name "server" might suggest.
 type server struct {
 	client protocol.ClientCloser
+	keeper bool
 
 	stateMu sync.Mutex
 	state   serverState

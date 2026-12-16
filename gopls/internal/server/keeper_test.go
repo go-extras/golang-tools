@@ -1,0 +1,94 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package server
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/settings"
+	"golang.org/x/tools/internal/testenv"
+)
+
+type keeperTestClient struct{ protocol.ClientCloser }
+
+func (keeperTestClient) PublishDiagnostics(context.Context, *protocol.PublishDiagnosticsParams) error {
+	return nil
+}
+
+// A clean package list does not imply a clean type check. A code action may
+// need the full pushed diagnostic even after a successful keeper handshake.
+func TestKeeperDiagnostics(t *testing.T) {
+	testenv.NeedsTool(t, "go")
+	defer cache.SetSharing(cache.SharingEnabled())
+	cache.SetSharing(true)
+	t.Setenv("GOPACKAGESDRIVER", "off")
+	t.Setenv("GOPLSCACHE", t.TempDir())
+	t.Setenv("GOWORK", "off")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range map[string]string{
+		"go.mod": "module example.com/keeper\ngo 1.26\n",
+		"p.go":   "package p\nvar _ = doesNotExist\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	opts := settings.DefaultOptions()
+	opts.ClientInfo.Name = "goplsd-keeper"
+	opts.Env = map[string]string{"CGO_ENABLED": "0", "GOFLAGS": "-mod=readonly", "GOENV": "off", "GOEXPERIMENT": "", "GOTOOLCHAIN": "local", "GOPROXY": "off"}
+	opts.BuildFlags = []string{"-mod=readonly"}
+	dir := protocol.URIFromPath(root)
+	env, err := cache.FetchGoEnv(ctx, dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.GoVersion != 27 {
+		t.Skip("requires Go 1.27")
+	}
+	session := cache.NewSession(ctx, cache.New(nil))
+	defer session.Shutdown(context.Background())
+	_, snapshot, release, err := session.NewView(ctx, &cache.Folder{Dir: dir, Name: "test", Env: *env, Options: opts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	snapshot.AwaitInitialized(ctx)
+	if !snapshot.CleanInitialSources() {
+		t.Fatalf("unclean source load: %v", snapshot.InitializationError())
+	}
+	file := protocol.URIFromPath(filepath.Join(root, "p.go"))
+	// Even when the client supplies the keeper name an editor gets the error.
+	editor := New(session, keeperTestClient{}, opts).(*server)
+	diags, err := editor.diagnose(ctx, snapshot, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diags[file]) != 1 {
+		t.Fatalf("editor diagnostics = %v", diags[file])
+	}
+	pd := cache.ToProtocolDiagnostics(diags[file]...)[0]
+	pd.Data = nil
+	saved := NewKeeper(session, keeperTestClient{}, opts).(*server)
+	saved.diagnoseSnapshot(ctx, snapshot, nil, 0)
+	if len(saved.findMatchingDiagnostics(file, pd)) != 0 {
+		t.Fatal("keeper eagerly checked packages")
+	}
+	_, err = saved.codeActionsMatchingDiagnostics(ctx, file, snapshot, []protocol.Diagnostic{pd}, func(protocol.CodeActionKind) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.findMatchingDiagnostics(file, pd)) != 1 {
+		t.Fatal("unbundled lookup did not recover the diagnostic")
+	}
+}

@@ -253,7 +253,7 @@ func (s *server) diagnoseSnapshot(ctx context.Context, snapshot *cache.Snapshot,
 		}
 	}
 
-	diagnostics, err := s.diagnose(ctx, snapshot)
+	diagnostics, err := s.diagnose(ctx, snapshot, true)
 	if err != nil {
 		if ctx.Err() == nil {
 			event.Error(ctx, "warning: while diagnosing snapshot", err, snapshot.Labels()...)
@@ -333,7 +333,7 @@ func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []
 	return diags, nil
 }
 
-func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMap, error) {
+func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot, push bool) (diagMap, error) {
 	ctx, done := event.Start(ctx, "server.diagnose", snapshot.Labels()...)
 	defer done()
 
@@ -424,6 +424,13 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMa
 		statusErr = nil
 	}
 	s.updateCriticalErrorStatus(ctx, snapshot, statusErr)
+
+	// A keeper waits for the same initialization and error reporting as an
+	// editor. Its MCP requests compute workspace and file diagnostics directly
+	// from the live snapshot. Only unbundled quick fixes need the push cache.
+	if push && s.deferInitialDiagnostics(snapshot) {
+		return diagnostics, nil
+	}
 
 	// Diagnose template (.tmpl) files.
 	tmplReports := template.Diagnostics(snapshot)
