@@ -136,6 +136,17 @@ func SetSharingRetentionBytes(n int64) {
 	trimRecentLocked()
 }
 
+// ReleaseRetainedPackages drops the strong references held for future
+// sessions without changing the configured bounds. A concurrent lookup can
+// still find and retain any result in use through its weak registration.
+func ReleaseRetainedPackages() {
+	sharing.mu.Lock()
+	defer sharing.mu.Unlock()
+	sharing.recent = nil
+	sharing.elements = nil
+	sharing.retainedBytes = 0
+}
+
 // touchLocked marks core as recently used.
 func touchLocked(core *sharedCore) {
 	// A core that cannot fit would evict the entire LRU, including itself.

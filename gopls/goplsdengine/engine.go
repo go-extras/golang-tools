@@ -48,6 +48,12 @@ func SetSharingRetentionBytes(n int64) {
 	cache.SetSharingRetentionBytes(n)
 }
 
+// ReleaseIdleMemory releases cached package results kept for future
+// sessions. It preserves live sessions and in-flight work.
+func ReleaseIdleMemory() {
+	cache.ReleaseRetainedPackages()
+}
+
 // Stats counts the loading, parsing, type-checking and analysis work of the
 // process, and the shared packages it retains.
 type Stats = cache.SharingStats

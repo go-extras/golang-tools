@@ -536,6 +536,25 @@ func TestSharingRetentionBudget(t *testing.T) {
 		t.Fatalf("binding an oversized core left %d retained cores and %d bytes; want 2 and 80", stats.Retained, stats.RetainedBytes)
 	}
 
+	// Dropping idle references must leave live bindings and both budgets intact.
+	ReleaseRetainedPackages()
+	if stats := GetSharingStats(); stats.Retained != 0 || stats.RetainedBytes != 0 {
+		t.Fatalf("idle release retained %d packages and %d bytes", stats.Retained, stats.RetainedBytes)
+	}
+	for i, pkg := range pkgs {
+		key := file.HashOf([]byte(fmt.Sprintf("%s %d", nonce, i)))
+		got, release, err := claimSharedCheck(t.Context(), key)
+		if release != nil {
+			release()
+		}
+		if got != pkg.shared || err != nil || release != nil {
+			t.Fatalf("live package %d lost on idle release (new check %t, error %v)", i, release != nil, err)
+		}
+	}
+	if stats := GetSharingStats(); stats.Retained != 2 || stats.RetainedBytes != 80 {
+		t.Fatalf("after reusing live packages got %d packages and %d bytes, want 2 and 80", stats.Retained, stats.RetainedBytes)
+	}
+
 	SetSharingRetention(1)
 	if stats := GetSharingStats(); stats.Retained != 1 || stats.RetainedBytes != 40 {
 		t.Fatalf("with a count limit of 1: retained %d, %d bytes; want 1, 40", stats.Retained, stats.RetainedBytes)
