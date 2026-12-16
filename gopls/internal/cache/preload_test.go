@@ -42,8 +42,8 @@ func TestPreloadFiles(t *testing.T) {
 	s.files.set(uris[0], first)
 	open := &overlay{uri: uris[1], version: 1}
 	s.view.fs.overlays[open.uri] = open
-	s.preloadFiles(t.Context(), nil)
-	s.preloadFiles(t.Context(), uris)
+	s.preloadFiles(t.Context(), nil, false)
+	s.preloadFiles(t.Context(), uris, false)
 	if calls := src.calls.Load(); calls != int64(len(uris)-1) || src.active.Load() != 0 {
 		t.Fatalf("read %d files, want %d with none in flight", calls, len(uris)-1)
 	}

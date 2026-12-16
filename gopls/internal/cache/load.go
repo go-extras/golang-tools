@@ -303,6 +303,7 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	if !s.initialized && s.sequenceID == 0 && s.view.typ == GoModView {
 		s.initialSources = cleanModuleSources(s.view.root.Path(), scopes, pkgs)
 	}
+	warmSymbols := !s.initialized && s.initialSymbolIndexLocked()
 
 	s.mu.Unlock()
 
@@ -317,7 +318,7 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	// TODO(rfindley, golang/go#57558): determine the set of directories based on
 	// loaded packages, so that reading files here is not necessary for
 	// correctness.
-	s.preloadFiles(ctx, files)
+	s.preloadFiles(ctx, files, warmSymbols)
 
 	if len(moduleErrs) > 0 {
 		return &moduleErrorMap{moduleErrs}

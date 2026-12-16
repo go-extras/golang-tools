@@ -1206,7 +1206,7 @@ func (s lockedSnapshot) ReadFile(ctx context.Context, uri protocol.DocumentURI) 
 
 // preloadFiles delegates to the view FileSource to read the requested uris in
 // parallel, without holding the snapshot lock.
-func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI) {
+func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI, warmSymbols bool) {
 	files := make([]file.Handle, len(uris))
 	// Most reads during a second attach are memoized. Keep the same
 	// I/O bound without starting a goroutine per workspace file.
@@ -1226,6 +1226,14 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 					continue
 				}
 				files[i] = fh
+				// Build file-local declaration tables while fetching the first
+				// clean list. Coalesce identical files across sessions. A failed
+				// lookup leaves the usual lazy search path responsible for it.
+				if pc := s.view.parseCache; warmSymbols && pc != nil && pc.symbols != nil {
+					if disk, ok := fh.(*diskFile); ok && disk.err == nil && strings.HasSuffix(string(uri), ".go") {
+						_, _ = pc.symbols.lookup(ctx, pc, disk)
+					}
+				}
 			}
 		})
 	}
