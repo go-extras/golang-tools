@@ -283,6 +283,10 @@ func newTypeCheckBatch(parseCache *parseCache, gopackagesdriver bool) *typeCheck
 	}
 }
 
+// Bound the fan-out of a single query against the shared result caches.
+// Dependencies run independently of this queue.
+const sharedQueryWorkers = 8
+
 // query executes a traversal of package information in the given typeCheckBatch.
 // For each package in importIDs, the package will be loaded "for import" (sans
 // syntax).
@@ -298,11 +302,31 @@ func newTypeCheckBatch(parseCache *parseCache, gopackagesdriver bool) *typeCheck
 func (b *typeCheckBatch) query(ctx context.Context, syntaxIDs []PackageID, pre preTypeCheck, post postTypeCheck, handles map[PackageID]*packageHandle) error {
 	b.addHandles(handles)
 
-	// Start a single goroutine for each requested package.
-	//
-	// Other packages are reached recursively, and will not be evaluated if they
-	// are not needed.
+	// Most packages in a second workspace are hits in pre. Thousands of
+	// runnable goroutines contending for the same cache can delay the few
+	// misses and the clients of other workspaces. Keep direct type checks
+	// and smaller requests on the usual one-goroutine-per-package path.
 	var g errgroup.Group
+	if pre != nil && sharing.enabled.Load() && len(syntaxIDs) > sharedQueryWorkers {
+		var next atomic.Int64
+		for range sharedQueryWorkers {
+			g.Go(func() error {
+				for {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					i := int(next.Add(1) - 1)
+					if i >= len(syntaxIDs) {
+						return nil
+					}
+					if err := b.handleSyntaxPackage(ctx, i, syntaxIDs[i], pre, post); err != nil {
+						return err
+					}
+				}
+			})
+		}
+		return g.Wait()
+	}
 	for i, id := range syntaxIDs {
 		g.Go(func() error {
 			if ctx.Err() != nil {
