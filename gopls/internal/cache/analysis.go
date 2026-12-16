@@ -655,6 +655,7 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 	// Build action graph for this package.
 	// Each graph node (action) is one unit of analysis.
 	actions := make(map[*analysis.Analyzer]*action)
+	var ready []*action
 	var mkAction func(a *analysis.Analyzer) *action
 	mkAction = func(a *analysis.Analyzer) *action {
 		act, ok := actions[a]
@@ -670,6 +671,14 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 				pkg:        pkg,
 				vdeps:      an.succs,
 				hdeps:      hdeps,
+			}
+			if len(hdeps) == 0 {
+				ready = append(ready, act)
+			} else {
+				act.pending.Store(int32(len(hdeps)))
+				for _, dep := range hdeps {
+					dep.users = append(dep.users, act)
+				}
 			}
 			actions[a] = act
 		}
@@ -693,7 +702,7 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 			return nil, err
 		}
 	}
-	execActions(ctx, roots)
+	execActions(ctx, ready)
 
 	// Don't return (or cache) the result in case of cancellation.
 	if err := ctx.Err(); err != nil {
@@ -852,7 +861,8 @@ type analysisPackage struct {
 // package (as different analyzers are applied, either in sequence or
 // parallel), and across packages (as dependencies are analyzed).
 type action struct {
-	once       sync.Once
+	pending    atomic.Int32 // unfinished horizontal dependencies
+	users      []*action    // actions that require this result
 	a          *analysis.Analyzer
 	fsource    file.Source // Snapshot.ReadFile, for Pass.ReadFile
 	stableName string      // cross-process stable name of analyzer
@@ -870,29 +880,34 @@ func (act *action) String() string {
 	return fmt.Sprintf("%s@%s", act.a.Name, act.pkg.pkg.metadata.ID)
 }
 
-// execActions executes a set of action graph nodes in parallel.
+// execActions starts each action exactly once, when its last input is
+// available. Many analyzers require the same few results. Starting one
+// waiter per edge would leave most workers blocked on those results.
+//
 // Postcondition: each action.summary is set, even in case of error.
-func execActions(ctx context.Context, actions []*action) {
+func execActions(ctx context.Context, ready []*action) {
 	var wg sync.WaitGroup
-	for _, act := range actions {
+	var start func(*action)
+	start = func(act *action) {
 		wg.Go(func() {
-			act.once.Do(func() {
-				execActions(ctx, act.hdeps) // analyze "horizontal" dependencies
-				act.result, act.summary, act.err = act.exec(ctx)
-				if act.err != nil {
-					act.summary = &actionSummary{Err: act.err.Error()}
-					// TODO(adonovan): suppress logging. But
-					// shouldn't the root error's causal chain
-					// include this information?
-					if false { // debugging
-						log.Printf("act.exec(%v) failed: %v", act, act.err)
-					}
-				}
-			})
+			act.result, act.summary, act.err = act.exec(ctx)
+			if act.err != nil {
+				act.summary = &actionSummary{Err: act.err.Error()}
+			}
 			if act.summary == nil {
 				panic("nil action.summary (#60551)")
 			}
+			// Publish the result, including errors, before releasing users.
+			// The last decrement observes every dependency's writes.
+			for _, user := range act.users {
+				if user.pending.Add(-1) == 0 {
+					start(user)
+				}
+			}
 		})
+	}
+	for _, act := range ready {
+		start(act)
 	}
 	wg.Wait()
 }
