@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"go/types"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -427,12 +429,50 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) (*pack
 	}
 	if sharing.enabled.Load() {
 		cfg.Mode |= packages.LoadMode(packagesinternal.TrySourceFiles)
+		if runtime.GOOS == "linux" && s.sequenceID == 0 {
+			cfg.BuildFlags = initialCgoFlags(cfg.BuildFlags, cfg.Env, s.view.folder.Env.GOFLAGS, runtime.GOMAXPROCS(0))
+		}
 	}
 	// We want to type check cgo code if go/types supports it.
 	if typesinternal.SetUsesCgo(&types.Config{}) {
 		cfg.Mode |= packages.LoadMode(packagesinternal.TypecheckCgo)
 	}
 	return cfg, nil
+}
+
+// cmd/go counts a waiting compiler adapter as an active build action.
+// During a cold cgo load, allow another independent action to run while
+// the adapter checks inputs and waits for subprocesses. Limit the extra
+// parallelism to the private compiler profile and honor explicit limits.
+func initialCgoFlags(flags, env []string, goflags string, procs int) []string {
+	if procs < 3 || procs >= 12 || strings.Contains(goflags, "-p") {
+		return flags
+	}
+	for _, f := range flags {
+		key, _, _ := strings.Cut(f, "=")
+		if key == "-p" || key == "--p" {
+			return flags
+		}
+	}
+	var enabled, adapter, overridden bool
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "CGO_ENABLED":
+			enabled = value == "1"
+		case "GOPLSD_CGO_COMPILER_CC":
+			adapter = value != ""
+		case "GOMAXPROCS":
+			overridden = value != ""
+		}
+	}
+	if !enabled || !adapter || overridden {
+		return flags
+	}
+	return append(flags, "-p="+strconv.Itoa(min(12, 2*procs)))
 }
 
 // buildMetadata populates the updates map with metadata updates to
