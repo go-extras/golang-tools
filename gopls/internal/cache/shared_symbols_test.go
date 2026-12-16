@@ -18,7 +18,8 @@ import (
 
 type symbolFileCounter struct {
 	file.Handle
-	reads atomic.Int64
+	reads      atomic.Int64
+	identities atomic.Int64
 }
 
 func TestSharedFileSymbols(t *testing.T) {
@@ -90,15 +91,28 @@ func TestSharedFileSymbols(t *testing.T) {
 }
 
 func (h *symbolFileCounter) Identity() file.Identity {
-	h.reads.Add(1)
+	h.identities.Add(1)
 	return h.Handle.Identity()
+}
+
+func (h *symbolFileCounter) Content() ([]byte, error) {
+	h.reads.Add(1)
+	return h.Handle.Content()
 }
 
 func TestSharedSymbolsSnapshot(t *testing.T) {
 	defer SetSharing(SharingEnabled())
 	SetSharing(true)
+	t.Run("file index", func(t *testing.T) { checkSnapshotSymbols(t, true) })
+	t.Run("package index", func(t *testing.T) { checkSnapshotSymbols(t, false) })
+}
+
+func checkSnapshotSymbols(t *testing.T, byFile bool) {
 	cache := newParseCache(0)
 	defer cache.stop()
+	if byFile {
+		cache.symbols = newFileSymbols()
+	}
 	const uri = protocol.DocumentURI("file:///p.go")
 	pkg := &metadata.Package{ID: "p", PkgPath: "p", GoFiles: []protocol.DocumentURI{uri}}
 	metadataFor := func(mp *metadata.Package) *metadata.Graph {
@@ -116,10 +130,14 @@ func TestSharedSymbolsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := saved.reads.Load()
+	accesses := func() int64 { return saved.reads.Load() + saved.identities.Load() }
+	before := accesses()
+	if n := saved.identities.Load(); (n == 0) != byFile {
+		t.Fatalf("file index %v, got %d package key identity reads", byFile, n)
+	}
 	again, err := s.Symbols(t.Context(), pkg.ID)
-	if err != nil || before == 0 || saved.reads.Load() != before || again[0] != first[0] {
-		t.Fatalf("repeated search recomputed a live symbol table: %d -> %d reads, err %v", before, saved.reads.Load(), err)
+	if err != nil || before == 0 || accesses() != before || again[0] != first[0] {
+		t.Fatalf("repeated search recomputed a live symbol table: %d -> %d reads, err %v", before, accesses(), err)
 	}
 
 	canceled, cancel := context.WithCancel(t.Context())

@@ -63,7 +63,7 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 				return bug.Errorf("missing metadata for %q", id)
 			}
 
-			key, fhs, err := symbolKey(ctx, mp, s)
+			fhs, err := symbolFiles(ctx, mp, s)
 			if err != nil {
 				return err
 			}
@@ -72,6 +72,7 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 				res[i], err = pc.symbols.forPackage(ctx, pc, fhs)
 				return err
 			}
+			key := symbolKey(mp, fhs)
 			if pkg, ok := filecache.GetOrFatal(symbolsKind, key, symbols.Decode); ok {
 				res[i] = pkg
 				return nil
@@ -235,7 +236,7 @@ func (s *fileSymbols) lookup(ctx context.Context, pc *parseCache, fh file.Handle
 	})
 }
 
-func symbolKey(ctx context.Context, mp *metadata.Package, fs file.Source) (file.Hash, []file.Handle, error) {
+func symbolFiles(ctx context.Context, mp *metadata.Package, fs file.Source) ([]file.Handle, error) {
 	seen := make(set.Set[protocol.DocumentURI])
 	var fhs []file.Handle
 	for _, list := range [][]protocol.DocumentURI{mp.GoFiles, mp.CompiledGoFiles} {
@@ -243,13 +244,19 @@ func symbolKey(ctx context.Context, mp *metadata.Package, fs file.Source) (file.
 			if seen.Insert(uri) {
 				fh, err := fs.ReadFile(ctx, uri)
 				if err != nil {
-					return file.Hash{}, nil, err // context cancelled
+					return nil, err // context canceled
 				}
 				fhs = append(fhs, fh)
 			}
 		}
 	}
 
+	return fhs, nil
+}
+
+// Only the persistent package index is keyed by the paths of all its files.
+// The shared in-memory index uses each disk file's content hash directly.
+func symbolKey(mp *metadata.Package, fhs []file.Handle) file.Hash {
 	hasher := sha256.New()
 	fmt.Fprintf(hasher, "symbols: %s\n", mp.PkgPath)
 	fmt.Fprintf(hasher, "files: %d\n", len(fhs))
@@ -258,5 +265,5 @@ func symbolKey(ctx context.Context, mp *metadata.Package, fs file.Source) (file.
 	}
 	var hash file.Hash
 	hasher.Sum(hash[:0])
-	return hash, fhs, nil
+	return hash
 }
