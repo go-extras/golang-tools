@@ -74,10 +74,11 @@ func New(store *memoize.Store) *Cache {
 	}
 
 	c := &Cache{
-		id:         strconv.FormatInt(index, 10),
-		store:      store,
-		memoizedFS: newMemoizedFS(),
-		symbols:    newFileSymbols(),
+		id:            strconv.FormatInt(index, 10),
+		store:         store,
+		memoizedFS:    newMemoizedFS(),
+		symbols:       newFileSymbols(),
+		analysisSlots: make(analysisSlots, 3),
 		modCache: &sharedModCache{
 			caches: make(map[string]*imports.DirInfoCache),
 			timers: make(map[string]*refreshTimer),
@@ -99,6 +100,10 @@ type Cache struct {
 
 	// Only shared sessions use this cache of immutable, file-relative symbols.
 	symbols *fileSymbols
+
+	// Shared sessions compete for CPU with editor requests. Limit actual
+	// package analyses across these sessions, independent of cache lookups.
+	analysisSlots analysisSlots
 
 	// store holds cached calculations.
 	//

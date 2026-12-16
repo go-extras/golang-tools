@@ -101,12 +101,13 @@ type parseCache struct {
 	expireAfter time.Duration // interval at which to collect expired cache entries
 	done        chan struct{} // closed when GC is stopped
 
-	mu      sync.Mutex
-	disk    *memoize.Store // optional, owned by the parent Cache
-	symbols *fileSymbols   // owned by the parent Cache, fixed at session creation
-	m       map[parseKey]*parseCacheEntry
-	lru     queue  // min-atime priority queue of *parseCacheEntry
-	clock   uint64 // clock time, incremented when the cache is updated
+	mu            sync.Mutex
+	disk          *memoize.Store // optional, owned by the parent Cache
+	symbols       *fileSymbols   // owned by the parent Cache, fixed at session creation
+	analysisSlots analysisSlots  // shared by sessions of the same embedded engine
+	m             map[parseKey]*parseCacheEntry
+	lru           queue  // min-atime priority queue of *parseCacheEntry
+	clock         uint64 // clock time, incremented when the cache is updated
 }
 
 // newParseCache creates a new parse cache and starts a goroutine to garbage

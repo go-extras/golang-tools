@@ -52,6 +52,7 @@ func NewSession(ctx context.Context, c *Cache) *Session {
 	if sharing.enabled.Load() {
 		s.parseCache.disk = &c.diskParses
 		s.parseCache.symbols = c.symbols
+		s.parseCache.analysisSlots = c.analysisSlots
 	}
 	event.Log(ctx, "New session", KeyCreateSession.Of(s))
 	return s

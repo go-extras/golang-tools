@@ -127,7 +127,7 @@ func (an *analysisNode) runShared(ctx context.Context, key file.Hash) (*analyzeS
 				sharing.analysisHits.Add(1)
 				return summary, nil
 			}
-			summary, err := an.run(ctx)
+			summary, err := an.batch.parseCache.analysisSlots.run(ctx, an.run)
 			if err != nil {
 				return nil, err
 			}
@@ -155,6 +155,27 @@ func (an *analysisNode) runShared(ctx context.Context, key file.Hash) (*analyzeS
 		return relocateSummary(stored, sharedAnalysisRoot, root), nil
 	}
 	return stored, nil
+}
+
+// Each analysis already limits its own fan-out, but multiple worktrees
+// can each fill the machine. A package starts only after its dependencies
+// finish. Wait for a slot inside the shared future, after both cache misses,
+// so hits and waiters for the same package never occupy one.
+type analysisSlots chan unit
+
+func (slots analysisSlots) run(ctx context.Context, start func(context.Context) (*analyzeSummary, error)) (*analyzeSummary, error) {
+	if slots != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case slots <- unit{}:
+		}
+		defer func() { <-slots }()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return start(ctx)
 }
 
 // relocateSummary returns a copy of s that names the files under folder
