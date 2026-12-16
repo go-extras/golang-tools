@@ -301,7 +301,8 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	s.meta = meta
 	s.workspacePackages = workspacePackages
 	if !s.initialized && s.sequenceID == 0 && s.view.typ == GoModView {
-		s.initialSources = cleanModuleSources(s.view.root.Path(), scopes, pkgs)
+		s.initialModule = cleanModuleLoad(s.view.root.Path(), scopes, pkgs)
+		s.initialSources = s.initialModule && allSourceLists(pkgs)
 	}
 	warmSymbols := !s.initialized && s.initialSymbolIndexLocked()
 
@@ -331,6 +332,18 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 // dependency graph makes go/packages discard its entire source list.
 // Check the returned roots too: refinement can introduce further errors.
 func cleanModuleSources(root string, scopes []loadScope, pkgs []*packages.Package) bool {
+	return cleanModuleLoad(root, scopes, pkgs) && allSourceLists(pkgs)
+}
+
+func allSourceLists(pkgs []*packages.Package) bool {
+	return !slices.ContainsFunc(pkgs, func(pkg *packages.Package) bool {
+		return !packagesinternal.FromSourceList(pkg)
+	})
+}
+
+// A private keeper can defer its diagnostic push even when cmd/go
+// had to compile a cgo dependency. Only a source list is shareable.
+func cleanModuleLoad(root string, scopes []loadScope, pkgs []*packages.Package) bool {
 	if len(scopes) != 2 || scopes[1] != packageLoadScope("builtin") {
 		return false
 	}
@@ -340,7 +353,7 @@ func cleanModuleSources(root string, scopes []loadScope, pkgs []*packages.Packag
 	}
 	var main bool
 	for _, pkg := range pkgs {
-		if !packagesinternal.FromSourceList(pkg) || len(pkg.Errors) > 0 || pkg.PkgPath == "" {
+		if len(packagesinternal.GetDepsErrors(pkg)) > 0 || len(pkg.Errors) > 0 || pkg.PkgPath == "" {
 			return false
 		}
 		if pkg.Module != nil && pkg.Module.Main && pkg.Module.Dir == root && len(pkg.GoFiles) > 0 {

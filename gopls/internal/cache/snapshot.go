@@ -102,8 +102,9 @@ type Snapshot struct {
 	// view.initializationSema.
 	initialized bool
 
-	// initialSources belongs to this snapshot alone. Never copy it
+	// The initial load flags belong to this snapshot alone. Never copy them
 	// across a file change, even if initialization itself is inherited.
+	initialModule  bool
 	initialSources bool
 
 	// initialErr holds the last error resulting from initialization. If
@@ -1283,6 +1284,14 @@ func (s *Snapshot) InitializationError() *InitializationError {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.initialErr
+}
+
+// CleanInitialModule reports a completed first module load with no reported
+// package errors. It says nothing about the source or type-checking results.
+func (s *Snapshot) CleanInitialModule() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sequenceID == 0 && s.initialized && s.initialErr == nil && s.initialModule
 }
 
 // CleanInitialSources reports whether this view's first snapshot finished

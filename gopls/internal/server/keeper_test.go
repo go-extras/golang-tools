@@ -25,6 +25,11 @@ func (keeperTestClient) PublishDiagnostics(context.Context, *protocol.PublishDia
 // A clean package list does not imply a clean type check. A code action may
 // need the full pushed diagnostic even after a successful keeper handshake.
 func TestKeeperDiagnostics(t *testing.T) {
+	t.Run("source", func(t *testing.T) { testKeeperDiagnostics(t, "0") })
+	t.Run("compiled", func(t *testing.T) { testKeeperDiagnostics(t, "1") })
+}
+
+func testKeeperDiagnostics(t *testing.T, cgo string) {
 	testenv.NeedsTool(t, "go")
 	defer cache.SetSharing(cache.SharingEnabled())
 	cache.SetSharing(true)
@@ -46,7 +51,7 @@ func TestKeeperDiagnostics(t *testing.T) {
 	ctx := t.Context()
 	opts := settings.DefaultOptions()
 	opts.ClientInfo.Name = "goplsd-keeper"
-	opts.Env = map[string]string{"CGO_ENABLED": "0", "GOFLAGS": "-mod=readonly", "GOENV": "off", "GOEXPERIMENT": "", "GOTOOLCHAIN": "local", "GOPROXY": "off"}
+	opts.Env = map[string]string{"CGO_ENABLED": cgo, "GOFLAGS": "-mod=readonly", "GOENV": "off", "GOEXPERIMENT": "", "GOTOOLCHAIN": "local", "GOPROXY": "off"}
 	opts.BuildFlags = []string{"-mod=readonly"}
 	dir := protocol.URIFromPath(root)
 	env, err := cache.FetchGoEnv(ctx, dir, opts)
@@ -64,8 +69,8 @@ func TestKeeperDiagnostics(t *testing.T) {
 	}
 	defer release()
 	snapshot.AwaitInitialized(ctx)
-	if !snapshot.CleanInitialSources() {
-		t.Fatalf("unclean source load: %v", snapshot.InitializationError())
+	if !snapshot.CleanInitialModule() || snapshot.CleanInitialSources() != (cgo == "0") {
+		t.Fatalf("initial module=%t, sources=%t, err=%v", snapshot.CleanInitialModule(), snapshot.CleanInitialSources(), snapshot.InitializationError())
 	}
 	file := protocol.URIFromPath(filepath.Join(root, "p.go"))
 	// Even when the client supplies the keeper name an editor gets the error.

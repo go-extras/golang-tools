@@ -328,7 +328,7 @@ func (s *server) codeActionsMatchingDiagnostics(ctx context.Context, uri protoco
 }
 
 func (s *server) deferInitialDiagnostics(snapshot *cache.Snapshot) bool {
-	return s.keeper && snapshot.CleanInitialSources() && len(snapshot.Overlays()) == 0
+	return s.keeper && snapshot.CleanInitialModule() && len(snapshot.Overlays()) == 0
 }
 
 func codeActionsForDiagnostic(ctx context.Context, snapshot *cache.Snapshot, sd *cache.Diagnostic, pd *protocol.Diagnostic, enabled func(protocol.CodeActionKind) bool) ([]protocol.CodeAction, error) {
