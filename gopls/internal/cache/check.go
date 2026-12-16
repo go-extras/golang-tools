@@ -1128,42 +1128,9 @@ func (s *Snapshot) getPackageHandles(ctx context.Context, ids []PackageID) (map[
 		nodes:          make(map[typerefs.IndexID]*handleNode),
 	}
 
-	var leaves []*handleNode
-	var makeNode func(*handleNode, PackageID) *handleNode
-	makeNode = func(from *handleNode, id PackageID) *handleNode {
-		idxID := s.view.pkgIndex.IndexID(id)
-		n, ok := b.nodes[idxID]
-		if !ok {
-			mp := meta.Packages[id]
-			if mp == nil {
-				panic(fmt.Sprintf("nil metadata for %q", id))
-			}
-			n = &handleNode{
-				mp:              mp,
-				idxID:           idxID,
-				unfinishedSuccs: int32(len(mp.DepsByPkgPath)),
-			}
-			if n.unfinishedSuccs == 0 {
-				leaves = append(leaves, n)
-			} else {
-				n.succs = make(map[PackageID]*handleNode, n.unfinishedSuccs)
-			}
-			b.nodes[idxID] = n
-			for _, depID := range mp.DepsByPkgPath {
-				n.succs[depID] = makeNode(n, depID)
-			}
-		}
-		// Add edge from predecessor.
-		if from != nil {
-			n.preds = append(n.preds, from)
-		}
-		return n
-	}
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		makeNode(nil, id)
+	leaves, err := b.collect(ctx, meta, ids)
+	if err != nil {
+		return nil, err
 	}
 
 	g, ctx := errgroup.WithContext(ctx)
@@ -1231,6 +1198,71 @@ type packageHandleBuilder struct {
 	// transitiveRefs is incrementally evaluated as package handles are built.
 	transitiveRefsMu sync.Mutex
 	transitiveRefs   map[typerefs.IndexID]*partialRefs // see getTransitiveRefs
+}
+
+// collect builds the dependency graph and returns the first nodes that
+// need evaluation. A warm edit often invalidates just a few packages. Read
+// the snapshot's persistent map once and finish intact subgraphs here, so
+// we don't launch a worker and take two locks for every cached package.
+func (b *packageHandleBuilder) collect(ctx context.Context, meta *metadata.Graph, ids []PackageID) ([]*handleNode, error) {
+	var lookup func(PackageID) (*packageHandle, bool)
+	if sharing.enabled.Load() {
+		b.s.mu.Lock()
+		cached := b.s.packages.Clone()
+		b.s.mu.Unlock()
+		defer cached.Destroy()
+		lookup = cached.Get
+	}
+
+	var leaves []*handleNode
+	var makeNode func(*handleNode, PackageID) *handleNode
+	makeNode = func(from *handleNode, id PackageID) *handleNode {
+		idxID := b.s.view.pkgIndex.IndexID(id)
+		n, ok := b.nodes[idxID]
+		if !ok {
+			mp := meta.Packages[id]
+			if mp == nil {
+				panic(fmt.Sprintf("nil metadata for %q", id))
+			}
+			n = &handleNode{
+				mp:              mp,
+				idxID:           idxID,
+				unfinishedSuccs: int32(len(mp.DepsByPkgPath)),
+			}
+			if n.unfinishedSuccs != 0 {
+				n.succs = make(map[PackageID]*handleNode, n.unfinishedSuccs)
+			}
+			b.nodes[idxID] = n
+			for _, depID := range mp.DepsByPkgPath {
+				dep := makeNode(n, depID)
+				n.succs[depID] = dep
+				if dep.ph != nil {
+					n.unfinishedSuccs--
+				}
+			}
+			if n.unfinishedSuccs == 0 {
+				if lookup != nil {
+					if ph, hit := lookup(id); hit && ph.mp == mp && ph.state >= validKey {
+						n.ph = ph
+						return n
+					}
+				}
+				leaves = append(leaves, n)
+			}
+		}
+		// Only unfinished nodes need to notify predecessors.
+		if from != nil && n.ph == nil {
+			n.preds = append(n.preds, from)
+		}
+		return n
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		makeNode(nil, id)
+	}
+	return leaves, ctx.Err()
 }
 
 // A handleNode represents a to-be-computed packageHandle within a graph of
