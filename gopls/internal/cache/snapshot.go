@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/tools/go/types/objectpath"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -1207,21 +1208,26 @@ func (s lockedSnapshot) ReadFile(ctx context.Context, uri protocol.DocumentURI) 
 // parallel, without holding the snapshot lock.
 func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI) {
 	files := make([]file.Handle, len(uris))
+	// Most reads during a second attach are memoized. Keep the same
+	// I/O bound without starting a goroutine per workspace file.
 	var wg sync.WaitGroup
-	iolimit := make(chan struct{}, 20) // I/O concurrency limiting semaphore
-	for i, uri := range uris {
-		wg.Add(1)
-		iolimit <- struct{}{}
-		go func(i int, uri protocol.DocumentURI) {
-			defer wg.Done()
-			fh, err := s.view.fs.ReadFile(ctx, uri)
-			<-iolimit
-			if err != nil && ctx.Err() == nil {
-				event.Error(ctx, fmt.Sprintf("reading %s", uri), err)
-				return
+	var next atomic.Int64
+	for range min(len(uris), 20) {
+		wg.Go(func() {
+			for {
+				i := next.Add(1) - 1
+				if i >= int64(len(uris)) {
+					return
+				}
+				uri := uris[i]
+				fh, err := s.view.fs.ReadFile(ctx, uri)
+				if err != nil && ctx.Err() == nil {
+					event.Error(ctx, fmt.Sprintf("reading %s", uri), err)
+					continue
+				}
+				files[i] = fh
 			}
-			files[i] = fh
-		}(i, uri)
+		})
 	}
 	wg.Wait()
 

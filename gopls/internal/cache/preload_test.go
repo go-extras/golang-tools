@@ -1,0 +1,56 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cache
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/protocol"
+)
+
+type preloadSource struct {
+	active, calls atomic.Int64
+	t             *testing.T
+}
+
+func (src *preloadSource) ReadFile(_ context.Context, uri protocol.DocumentURI) (file.Handle, error) {
+	if src.active.Add(1) > 20 {
+		src.t.Error("exceeded file read limit")
+	}
+	defer src.active.Add(-1)
+	src.calls.Add(1)
+	return &diskFile{uri: uri}, nil
+}
+
+func TestPreloadFiles(t *testing.T) {
+	root := t.TempDir()
+	src := &preloadSource{t: t}
+	s := &Snapshot{view: &View{fs: newOverlayFS(src)}, files: newFileMap()}
+	defer s.files.destroy()
+	uris := make([]protocol.DocumentURI, 417)
+	for i := range uris {
+		uris[i] = protocol.URIFromPath(filepath.Join(root, fmt.Sprintf("p%d.go", i)))
+	}
+	first := &diskFile{uri: uris[0]}
+	s.files.set(uris[0], first)
+	open := &overlay{uri: uris[1], version: 1}
+	s.view.fs.overlays[open.uri] = open
+	s.preloadFiles(t.Context(), nil)
+	s.preloadFiles(t.Context(), uris)
+	if calls := src.calls.Load(); calls != int64(len(uris)-1) || src.active.Load() != 0 {
+		t.Fatalf("read %d files, want %d with none in flight", calls, len(uris)-1)
+	}
+	for i, uri := range uris {
+		fh, ok := s.files.get(uri)
+		if !ok || fh.URI() != uri || i == 0 && fh != first || i == 1 && fh != open {
+			t.Fatalf("wrong handle for %v", uri)
+		}
+	}
+}
