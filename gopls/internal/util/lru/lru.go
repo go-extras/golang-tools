@@ -45,6 +45,17 @@ func (c *Cache[K, V]) Set(key K, value V, size int) {
 	c.impl.set(key, value, size)
 }
 
+// Clear drops the cached values without changing the capacity or
+// invalidating values already returned by Get.
+func (c *Cache[K, V]) Clear() {
+	impl := c.impl
+	impl.mu.Lock()
+	defer impl.mu.Unlock()
+	impl.m = make(map[any]*entry)
+	impl.oldest, impl.newest = nil, nil
+	impl.used = 0
+}
+
 // New creates a new Cache with the given capacity, which must be positive.
 //
 // The cache capacity uses arbitrary units, which are specified during the Set

@@ -51,6 +51,35 @@ func TestGetMemory(t *testing.T) {
 	}
 }
 
+func TestReleaseWithPendingWrite(t *testing.T) {
+	key := uniqueKey()
+	const kind = "TestReleaseWithPendingWrite"
+	persist := filecache.PrepareSet(kind, key, []byte("result"))
+	live, ok := filecache.GetMemory(kind, key, filecache.Bytes)
+	if !ok || string(live) != "result" {
+		t.Fatal("missing pending result")
+	}
+	filecache.ReleaseMemory()
+	if _, ok := filecache.GetMemory(kind, key, filecache.Bytes); ok {
+		t.Fatal("release retained a pending result")
+	}
+	if err := persist(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := filecache.Get(kind, key, filecache.Bytes)
+	if err != nil || !bytes.Equal(live, got) || string(live) != "result" {
+		t.Fatalf("after release: %q, %v", got, err)
+	}
+	filecache.ReleaseMemory()
+	if _, ok := filecache.GetMemory(kind, key, filecache.Bytes); ok {
+		t.Fatal("release retained a decoded result")
+	}
+	got, err = filecache.Get(kind, key, filecache.Bytes)
+	if err != nil || !bytes.Equal(live, got) {
+		t.Fatalf("disk reload: %q, %v", got, err)
+	}
+}
+
 func TestBasics(t *testing.T) {
 	const kind = "TestBasics"
 	key := uniqueKey() // never used before

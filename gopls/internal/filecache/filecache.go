@@ -77,6 +77,12 @@ func Start() {
 // implementations that access the same entries many times.
 var memCache = lru.New[memKey, any](100 * 1e6)
 
+// ReleaseMemory discards the in-process cache. It leaves the disk cache
+// and pending writes intact. Concurrent readers can repopulate it.
+func ReleaseMemory() {
+	memCache.Clear()
+}
+
 type memKey struct {
 	kind string
 	key  [32]byte

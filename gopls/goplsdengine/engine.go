@@ -13,11 +13,13 @@ import (
 
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/debug"
+	"golang.org/x/tools/gopls/internal/filecache"
 	"golang.org/x/tools/gopls/internal/lsprpc"
 	goplsmcp "golang.org/x/tools/gopls/internal/mcp"
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/internal/gocommand"
 	"golang.org/x/tools/internal/jsonrpc2"
+	"golang.org/x/tools/internal/modindex"
 )
 
 // SetGoCommandStarter configures how the embedded engine starts Go SDK
@@ -56,10 +58,13 @@ func SetSharingRetentionBytes(n int64) {
 	cache.SetSharingRetentionBytes(n)
 }
 
-// ReleaseIdleMemory releases cached package results kept for future
-// sessions. It preserves live sessions and in-flight work.
+// ReleaseIdleMemory drops recent packages, cached file results, and
+// module indexes retained for later sessions. References held by live
+// sessions and in-flight disk writes remain valid.
 func ReleaseIdleMemory() {
 	cache.ReleaseRetainedPackages()
+	filecache.ReleaseMemory()
+	modindex.ReleaseMemory()
 }
 
 // Stats counts the loading, parsing, type-checking and analysis work of the

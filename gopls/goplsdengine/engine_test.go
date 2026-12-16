@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"golang.org/x/tools/gopls/goplsdengine"
+	"golang.org/x/tools/gopls/internal/filecache"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/internal/jsonrpc2"
 )
@@ -145,4 +146,20 @@ func fileCache(t *testing.T) string {
 		}
 	})
 	return dir
+}
+
+// ReleaseIdleMemory may race a new session. It must drop the cache's
+// reference without modifying bytes returned to an existing reader.
+func TestReleaseIdleMemory(t *testing.T) {
+	const kind = "TestReleaseIdleMemory"
+	var key [32]byte
+	filecache.PrepareSet(kind, key, []byte("live"))
+	live, ok := filecache.GetMemory(kind, key, filecache.Bytes)
+	if !ok || string(live) != "live" {
+		t.Fatal("missing initial result")
+	}
+	goplsdengine.ReleaseIdleMemory()
+	if _, ok := filecache.GetMemory(kind, key, filecache.Bytes); ok || string(live) != "live" {
+		t.Fatal("wrong file cache lifetime")
+	}
 }
