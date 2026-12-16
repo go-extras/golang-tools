@@ -523,17 +523,17 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot, push bo
 	// merged before they can be reported.
 	var pkgDiags, analysisDiags diagMap
 	// Collect package diagnostics.
-	wg.Go(func() {
+	check := func() {
 		var err error
 		pkgDiags, err = snapshot.PackageDiagnostics(ctx, moremaps.KeySlice(toDiagnose)...)
 		if err != nil {
 			event.Error(ctx, "warning: diagnostics failed", err, snapshot.Labels()...)
 		}
-	})
+	}
 
 	// Get diagnostics from analysis framework.
 	// This includes type-error analyzers, which suggest fixes to compiler errors.
-	wg.Go(func() {
+	analyze := func() {
 		var err error
 		// TODO(rfindley): here and above, we should avoid using the first result
 		// if err is non-nil (though as of today it's OK).
@@ -560,7 +560,9 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot, push bo
 			event.Error(ctx, "warning: analyzing package", err, append(snapshot.Labels(), label.Package.Of(keys.Join(moremaps.KeySlice(toDiagnose))))...)
 			return
 		}
-	})
+	}
+
+	run.schedule(ctx, &wg, push && len(toAnalyze) == 1 && len(toDiagnose) > 1, check, analyze)
 
 	// All status updates are complete. A newer snapshot can now join
 	// dependency checks if this one is canceled inside the type checker.

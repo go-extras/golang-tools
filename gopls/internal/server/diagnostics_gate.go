@@ -55,6 +55,24 @@ func (g diagnosticsGate) enter(ctx context.Context) (diagnosticsRun, error) {
 	return run, nil
 }
 
+// A push for a single open package may coincide with a pull for the
+// edited file. Let them share the analysis of that package before checking
+// the rest of the workspace. Both results are still required for the push.
+// Keep the usual parallel checks for private servers and other workloads.
+func (r diagnosticsRun) schedule(ctx context.Context, wg *sync.WaitGroup, prioritizeOpen bool, check, analyze func()) {
+	if r.running != nil && prioritizeOpen {
+		wg.Go(func() {
+			analyze()
+			if ctx.Err() == nil {
+				check()
+			}
+		})
+		return
+	}
+	wg.Go(check)
+	wg.Go(analyze)
+}
+
 // Only the live slot can be handed off. The owner still joins its workers
 // and holds the snapshot until they return, including on cancellation.
 func (r diagnosticsRun) wait(ctx context.Context, wait func()) {

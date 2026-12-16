@@ -7,6 +7,7 @@ package server
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -115,6 +116,63 @@ func TestDiagnosticsHandoff(t *testing.T) {
 				synctest.Wait()
 				if len(gate.live) != 0 || len(gate.running) != 0 {
 					t.Fatal("leaked diagnosis slot")
+				}
+			})
+		})
+	}
+}
+
+func TestDiagnosticsOpenPackage(t *testing.T) {
+	for _, test := range []struct {
+		name                       string
+		shared, prioritize, cancel bool
+	}{
+		{"private", false, true, false},
+		{"other workloads", true, false, false},
+		{"open package", true, true, false},
+		{"superseded", true, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				gate := newDiagnosticsGate(test.shared)
+				run, err := gate.enter(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer run.finish()
+				var wg sync.WaitGroup
+				checked, started, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				run.schedule(ctx, &wg, test.prioritize, func() { close(checked) }, func() {
+					close(started)
+					<-release
+				})
+				<-started
+				synctest.Wait()
+				early := false
+				select {
+				case <-checked:
+					early = true
+				default:
+				}
+				if early == (test.shared && test.prioritize) {
+					t.Errorf("workspace check started while analyzing: %t", early)
+				}
+				if test.cancel {
+					cancel()
+				}
+				close(release)
+				run.wait(ctx, wg.Wait)
+				select {
+				case <-checked:
+					if test.cancel {
+						t.Error("started a superseded workspace check")
+					}
+				default:
+					if !test.cancel {
+						t.Error("lost the workspace check")
+					}
 				}
 			})
 		})
