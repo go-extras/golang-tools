@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"weak"
 
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
@@ -87,6 +88,54 @@ func TestSharedFileSymbols(t *testing.T) {
 	unreadable.err = errors.New("unreadable")
 	if _, err := snapshot(a, &unreadable).Symbols(ctx, "p"); !errors.Is(err, unreadable.err) {
 		t.Fatalf("failed read reused cached symbols: %v", err)
+	}
+}
+
+func TestSharedFileSymbolsHints(t *testing.T) {
+	defer SetSharing(SharingEnabled())
+	SetSharing(true)
+	ctx := t.Context()
+	c := New(nil)
+	session := NewSession(ctx, c)
+	defer session.Shutdown(ctx)
+
+	// Both declarations have SHA-256 prefix d9da. Lookups that race
+	// with a slot replacement must still compare the entire digest.
+	saved := func(name string) *diskFile {
+		data := []byte("package p\nvar " + name + " int\n")
+		return &diskFile{uri: "file:///p.go", content: data, hash: file.HashOf(data)}
+	}
+	left, right := saved("N15"), saved("N36")
+	slot := &c.symbols.hints()[0xdad9]
+	check := func(f *diskFile, name string) {
+		t.Helper()
+		got, err := c.symbols.lookup(ctx, session.parseCache, f)
+		if err != nil || len(got) != 1 || got[0].Name != name {
+			t.Fatalf("want %s, got %v, %v", name, got, err)
+		}
+	}
+	before := GetSharingStats().Parses
+	check(left, "N15")
+	check(right, "N36")
+	entry, ok := c.symbols.recent.Get(right.hash)
+	if !ok || slot.Load() == nil || slot.Load().Value() != entry {
+		t.Fatal("second table did not occupy the shared hint slot")
+	}
+	check(left, "N15") // collision, still present in the LRU
+	slot.Store(new(weak.Pointer[fileSymbolTable]))
+	check(right, "N36") // collected hint
+	if n := GetSharingStats().Parses - before; n != 2 {
+		t.Fatalf("got %d parses, want 2", n)
+	}
+	// Keep the table alive while discarding the LRU. A live hint
+	// should still return the original immutable declarations.
+	ref := weak.Make(entry)
+	slot.Store(&ref)
+	c.symbols.recent = newFileSymbols().recent
+	check(right, "N36")
+	runtime.KeepAlive(entry)
+	if n := GetSharingStats().Parses - before; n != 2 {
+		t.Fatalf("parsed again despite a live hint: %d parses", n)
 	}
 }
 

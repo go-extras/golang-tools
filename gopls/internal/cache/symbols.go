@@ -7,10 +7,13 @@ package cache
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"weak"
 
 	"golang.org/x/sync/errgroup"
@@ -191,14 +194,27 @@ func (c *parseCache) symbolPackage(ctx context.Context, fhs []file.Handle) (*sym
 // those URIs, and a cold search otherwise queues thousands of cache reads
 // behind export data and diagnostics. Do not retain source bytes or syntax.
 type fileSymbols struct {
-	recent  *lru.Cache[file.Hash, []symbols.Symbol]
+	recent  *lru.Cache[file.Hash, *fileSymbolTable]
 	pending *futureCache[file.Hash, []symbols.Symbol]
+	hints   func() *symbolHints
+}
+
+// Concurrent searches read many of the same files at once. A successful
+// hint avoids taking the LRU lock and skips the recency update. Only the
+// LRU owns the tables. A collision, a cleared weak pointer, or a cache
+// eviction may cost a lookup or a parse, but cannot select another file.
+type symbolHints [1 << 16]atomic.Pointer[weak.Pointer[fileSymbolTable]]
+
+type fileSymbolTable struct {
+	hash file.Hash
+	data []symbols.Symbol
 }
 
 func newFileSymbols() *fileSymbols {
 	return &fileSymbols{
-		recent:  lru.New[file.Hash, []symbols.Symbol](32 << 20),
+		recent:  lru.New[file.Hash, *fileSymbolTable](32 << 20),
 		pending: newFutureCache[file.Hash, []symbols.Symbol](false),
+		hints:   sync.OnceValue(func() *symbolHints { return new(symbolHints) }),
 	}
 }
 
@@ -234,23 +250,32 @@ func (s *fileSymbols) lookup(ctx context.Context, pc *parseCache, fh file.Handle
 	if !ok || disk.err != nil {
 		return compute(ctx)
 	}
+	slot := &s.hints()[binary.LittleEndian.Uint16(disk.hash[:])]
+	if hint := slot.Load(); hint != nil {
+		if table := hint.Value(); table != nil && table.hash == disk.hash {
+			return table.data, nil
+		}
+	}
 	if table, ok := s.recent.Get(disk.hash); ok {
-		return table, nil
+		return table.data, nil
 	}
 	return s.pending.get(ctx, disk.hash, func(ctx context.Context) ([]symbols.Symbol, error) {
 		if table, ok := s.recent.Get(disk.hash); ok {
-			return table, nil
+			return table.data, nil
 		}
 		table, err := compute(ctx)
 		if err != nil {
 			return nil, err
 		}
 		// Charge the key and cache entry even for files with no declarations.
-		size := 192 + cap(table)*40
+		size := 256 + cap(table)*40
 		for _, sym := range table {
 			size += len(sym.Name)
 		}
-		s.recent.Set(disk.hash, table, size)
+		entry := &fileSymbolTable{disk.hash, table}
+		hint := weak.Make(entry)
+		s.recent.Set(disk.hash, entry, size)
+		slot.Store(&hint)
 		return table, nil
 	})
 }

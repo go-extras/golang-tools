@@ -79,14 +79,14 @@ func TestInitialListHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	table, ok := c.symbols.recent.Get(file.Identity().Hash)
-	if !ok || len(table) != 1 || table[0].Name != "E" {
+	if !ok || len(table.data) != 1 || table.data[0].Name != "E" {
 		t.Fatalf("initial symbol table = %v, found = %t", table, ok)
 	}
 	fence.Add(1) // No input changed since publication.
 	consumer := open(false)
 	packages, err := consumer.Symbols(ctx, "example.com/m")
 	if err != nil || len(packages) != 1 || len(packages[0].Symbols) != 1 ||
-		len(packages[0].Symbols[0]) != 1 || &packages[0].Symbols[0][0] != &table[0] {
+		len(packages[0].Symbols[0]) != 1 || &packages[0].Symbols[0][0] != &table.data[0] {
 		t.Fatalf("second view did not reuse the saved declaration table: %v", err)
 	}
 	if calls.Load() != 3 || donor.MetadataGraph() == consumer.MetadataGraph() {
