@@ -1,0 +1,208 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cache
+
+import (
+	"context"
+	"crypto/sha256"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/gopls/internal/util/pathutil"
+	"golang.org/x/tools/internal/packagesinternal"
+)
+
+// initialLists hands the result of a clean module query from one live view
+// to one other view. Only the read-only outputs of the built-in source
+// driver are shared. Each consumer still constructs its own metadata graph,
+// file handles, filters and diagnostics. There is no reuse across checkouts.
+type initialLists struct {
+	verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)
+	mu     sync.Mutex
+	byRoot map[string]initialList
+}
+
+type initialList struct {
+	owner    *View
+	key      listKey
+	packages []*packages.Package
+}
+
+type listKey struct {
+	root, module, sdk, modcache, version string
+	mode                                 packages.LoadMode
+	env, inputs                          [32]byte
+}
+
+// SetSourceVerifier configures initial module list handoffs before NewSession.
+// A verifier must reject local replacements outside the fingerprinted trees.
+func (c *Cache) SetSourceVerifier(verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)) {
+	c.initialLists.verify = verify
+}
+
+func (l *initialLists) forget(v *View) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	v.listClosed = true
+	for root, list := range l.byRoot {
+		if list.owner == v {
+			delete(l.byRoot, root)
+		}
+	}
+}
+
+func (l *initialLists) take(v *View, key listKey) []*packages.Package {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	list, ok := l.byRoot[key.root]
+	if !ok || list.owner == v || v.listClosed {
+		return nil
+	}
+	delete(l.byRoot, key.root)
+	if list.key != key {
+		return nil
+	}
+	return list.packages
+}
+
+func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Hold at most one graph per checkout, and never keep a view alive
+	// past shutdown, even if a canceled initialization returns late.
+	if v.listClosed || len(l.byRoot) >= 16 {
+		return
+	}
+	if l.byRoot == nil {
+		l.byRoot = make(map[string]initialList)
+	}
+	l.byRoot[key.root] = initialList{v, key, pkgs}
+}
+
+func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, error) {
+	l := s.view.initialLists
+	key, eligible := s.listKey(cfg, query, scopes)
+	ctx := cfg.Context
+	var fence [32]byte
+	if eligible {
+		key.inputs, fence, eligible = l.verify(ctx, key.root, key.sdk, key.modcache)
+		if eligible && ctx.Err() == nil {
+			if result := l.take(s.view, key); result != nil {
+				return result, nil
+			}
+		}
+	}
+	pkgs, err := packages.Load(cfg, query...)
+	sharing.loads.Add(1)
+	sharing.loadedPackages.Add(int64(len(pkgs)))
+	if eligible && err == nil && ctx.Err() == nil && cleanModuleSources(cfg.Dir, scopes, pkgs) && key.covers(pkgs) {
+		// A scan after loading alone could bind old output to a newer
+		// tree. Both scans must match before offering the result.
+		if after, end, ok := l.verify(ctx, key.root, key.sdk, key.modcache); ok && key.inputs == after && fence == end && ctx.Err() == nil {
+			l.put(s.view, key, pkgs)
+		}
+	}
+	return pkgs, err
+}
+
+func (s *Snapshot) listKey(cfg *packages.Config, query []string, scopes []loadScope) (listKey, bool) {
+	v := s.view
+	if v.initialLists == nil || v.initialLists.verify == nil || !sharing.enabled.Load() ||
+		s.sequenceID != 0 || v.typ != GoModView || !cfg.Tests || len(cfg.Overlay) != 0 ||
+		!slices.Equal(cfg.BuildFlags, []string{"-mod=readonly"}) ||
+		!slices.Equal(query, []string{filepath.Join(cfg.Dir, "..."), "builtin"}) ||
+		len(scopes) != 2 || scopes[1] != packageLoadScope("builtin") {
+		return listKey{}, false
+	}
+	mod, ok := scopes[0].(moduleLoadScope)
+	goenv := v.folder.Env
+	version := v.GoVersionString()
+	if !ok || mod.dir != cfg.Dir || mod.modulePath == "" || goenv.EffectiveGOPACKAGESDRIVER != "" ||
+		(version != "go1.27.4" && version != "go1.27.5") {
+		return listKey{}, false
+	}
+	// The driver passes the effective environment to the go command.
+	// EnvSlice order is arbitrary and the last definition of each key wins.
+	env := make(map[string]string)
+	for _, entry := range cfg.Env {
+		k, value, ok := strings.Cut(entry, "=")
+		if !ok || k == "" || strings.IndexByte(entry, 0) >= 0 {
+			return listKey{}, false
+		}
+		env[k] = value
+	}
+	if env["GOWORK"] != "off" || env["CGO_ENABLED"] != "0" || env["GOTOOLCHAIN"] != "local" ||
+		env["GO111MODULE"] == "off" || env["GOFLAGS"] != "-mod=readonly" || env["GOENV"] != "off" ||
+		env["GOPROXY"] != "off" || env["GOEXPERIMENT"] != "" || env["GOCACHEPROG"] != "" {
+		return listKey{}, false
+	}
+	h := sha256.New()
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		h.Write([]byte(name + "=" + env[name] + "\x00"))
+	}
+	key := listKey{
+		root: cfg.Dir, module: mod.modulePath, mode: cfg.Mode,
+		sdk: goenv.GOROOT, modcache: goenv.GOMODCACHE, version: version,
+	}
+	h.Sum(key.env[:0])
+	return key, true
+}
+
+// Reject any dependency the proof cannot cover, including synthetic
+// sources outside the named trees. buildMetadata discards test mains.
+func (k listKey) covers(pkgs []*packages.Package) bool {
+	seen := make(map[*packages.Package]bool)
+	var visit func(*packages.Package) bool
+	visit = func(pkg *packages.Package) bool {
+		if seen[pkg] {
+			return true
+		}
+		if len(seen) >= 8192 || len(pkg.Errors) > 0 || len(packagesinternal.GetDepsErrors(pkg)) > 0 ||
+			!packagesinternal.FromSourceList(pkg) {
+			return false
+		}
+		seen[pkg] = true
+		if !isTestMain(pkg) {
+			if !k.contains(pkg.Dir) {
+				return false
+			}
+			for _, group := range [][]string{pkg.GoFiles, pkg.CompiledGoFiles, pkg.IgnoredFiles, pkg.OtherFiles, pkg.EmbedFiles} {
+				for _, path := range group {
+					if !k.contains(path) {
+						return false
+					}
+				}
+			}
+			for mod := pkg.Module; mod != nil; mod = mod.Replace {
+				if mod.Dir != "" && !k.contains(mod.Dir) || mod.GoMod != "" && !k.contains(mod.GoMod) {
+					return false
+				}
+			}
+		}
+		for _, dep := range pkg.Imports {
+			if !visit(dep) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, pkg := range pkgs {
+		if !visit(pkg) {
+			return false
+		}
+	}
+	return true
+}
+
+func (k listKey) contains(path string) bool {
+	if k.root == "" || k.sdk == "" || k.modcache == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	return pathutil.InDir(k.root, path) || pathutil.InDir(k.sdk, path) || pathutil.InDir(k.modcache, path)
+}

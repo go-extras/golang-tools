@@ -247,6 +247,7 @@ func (s *Session) createView(ctx context.Context, def *viewDefinition) (*View, *
 	v := &View{
 		id:                   strconv.FormatInt(index, 10),
 		gocmdRunner:          s.gocmdRunner,
+		initialLists:         &s.cache.initialLists,
 		initialWorkspaceLoad: make(chan struct{}),
 		initializationSema:   make(chan struct{}, 1),
 		reloadSema:           make(chan struct{}, 1),

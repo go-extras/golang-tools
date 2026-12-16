@@ -61,13 +61,25 @@ func ReadStats() Stats {
 // engine use the same cache.
 type Engine struct {
 	server *lsprpc.StreamServer
+	cache  *cache.Cache
 }
 
 // New returns an engine with a new cache.
 func New() *Engine {
-	return &Engine{server: lsprpc.NewStreamServer(cache.New(nil), false, func(o *settings.Options) {
+	c := cache.New(nil)
+	return &Engine{cache: c, server: lsprpc.NewStreamServer(c, false, func(o *settings.Options) {
 		o.SynchronousWatchedFiles = true
 	})}
+}
+
+// SetSourceVerifier allows a second session in the same checkout to take
+// a clean source list from a live session. Call before serving sessions.
+// The verifier must pass only if it can fingerprint the full checkout,
+// SDK and module cache at the given absolute paths. It returns an identity
+// for all inputs and an additional fence for changes during the Go command.
+// Returning false requests a fresh Go command.
+func (e *Engine) SetSourceVerifier(verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)) {
+	e.cache.SetSourceVerifier(verify)
 }
 
 // ServeLSP serves one LSP session over conn. It returns when the
