@@ -56,12 +56,48 @@ type File struct {
 
 	// resolveOnce guards the lazy ast.Object resolution. See [File.Resolve].
 	resolveOnce sync.Once
+
+	// origin is the file whose syntax tree this file shares, if it was made
+	// by [File.Rebind]. Resolution and cursors belong to the origin, because
+	// they are properties of the shared tree.
+	origin *File
+}
+
+// Rebind returns a view of pgf under uri, for a package shared between
+// worktrees. The view shares the syntax tree and source. tok must describe
+// the same file as pgf.Tok, at the same base, under the new file name.
+func (pgf *File) Rebind(uri protocol.DocumentURI, tok *token.File) *File {
+	origin := pgf
+	if pgf.origin != nil {
+		origin = pgf.origin
+	}
+	var errs scanner.ErrorList
+	for _, err := range pgf.ParseErr {
+		moved := *err
+		moved.Pos.Filename = tok.Name()
+		errs = append(errs, &moved)
+	}
+	return &File{
+		URI:      uri,
+		Mode:     pgf.Mode,
+		File:     pgf.File,
+		Tok:      tok,
+		Src:      pgf.Src,
+		fixedSrc: pgf.fixedSrc,
+		fixedAST: pgf.fixedAST,
+		Mapper:   protocol.NewMapper(uri, pgf.Src),
+		ParseErr: errs,
+		origin:   origin,
+	}
 }
 
 func (pgf *File) String() string { return string(pgf.URI) }
 
 // Cursor returns a cursor for pgf.File, for fast and convenient navigation.
 func (pgf *File) Cursor() inspector.Cursor {
+	if pgf.origin != nil {
+		return pgf.origin.Cursor()
+	}
 	pgf.cursorOnce.Do(func() {
 		inspect := inspector.New([]*ast.File{pgf.File})
 		pgf.cursor, _ = inspect.Root().FirstChild()
@@ -159,6 +195,10 @@ func (pgf *File) CheckPos(pos token.Pos) {
 //   - pgf.File.Unresolved
 //   - Ident.Obj, for any Ident in pgf.File
 func (pgf *File) Resolve() {
+	if pgf.origin != nil {
+		pgf.origin.Resolve()
+		return
+	}
 	pgf.resolveOnce.Do(func() {
 		if pgf.File.Scope != nil {
 			return // already resolved by parsing without SkipObjectResolution.

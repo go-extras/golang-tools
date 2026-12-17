@@ -127,6 +127,13 @@ var IndexDir string = func() string {
 // directory; see [Read].
 var cache sync.Map // from gomodcache (string) to *cacheEntry
 
+// ReleaseMemory drops memoized indexes without modifying their files
+// or invalidating an index already returned by Read. A concurrent Read
+// may repopulate the cache.
+func ReleaseMemory() {
+	cache.Clear()
+}
+
 type cacheEntry struct {
 	payloadFile string // the file the index was read from
 	index       *Index

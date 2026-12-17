@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"go/types"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -129,8 +131,11 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	cfg := s.config(ctx, allowNetwork)
-	pkgs, err := packages.Load(cfg, query...)
+	cfg, err := s.config(ctx, allowNetwork)
+	if err != nil {
+		return err
+	}
+	pkgs, err := s.loadPackages(cfg, query, scopes)
 
 	// If the context was canceled, return early. Otherwise, we might be
 	// type-checking an incomplete result. Check the context directly,
@@ -308,6 +313,12 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	}
 	s.meta = meta
 	s.workspacePackages = workspacePackages
+	s.symbolSearches = nil
+	if !s.initialized && s.sequenceID == 0 && s.view.typ == GoModView {
+		s.initialModule = cleanModuleLoad(s.view.root.Path(), scopes, pkgs)
+		s.initialSources = s.initialModule && allSourceLists(pkgs)
+	}
+	warmSymbols := !s.initialized && s.initialSymbolIndexLocked()
 
 	s.mu.Unlock()
 
@@ -322,13 +333,48 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	// TODO(rfindley, golang/go#57558): determine the set of directories based on
 	// loaded packages, so that reading files here is not necessary for
 	// correctness.
-	s.preloadFiles(ctx, files)
+	s.preloadFiles(ctx, files, warmSymbols)
 
 	if len(moduleErrs) > 0 {
 		return &moduleErrorMap{moduleErrs}
 	}
 
 	return nil
+}
+
+// A failed, incomplete, or generated-input package anywhere in the
+// dependency graph makes go/packages discard its entire source list.
+// Check the returned roots too: refinement can introduce further errors.
+func cleanModuleSources(root string, scopes []loadScope, pkgs []*packages.Package) bool {
+	return cleanModuleLoad(root, scopes, pkgs) && allSourceLists(pkgs)
+}
+
+func allSourceLists(pkgs []*packages.Package) bool {
+	return !slices.ContainsFunc(pkgs, func(pkg *packages.Package) bool {
+		return !packagesinternal.FromSourceList(pkg)
+	})
+}
+
+// A private keeper can defer its diagnostic push even when cmd/go
+// had to compile a cgo dependency. Only a source list is shareable.
+func cleanModuleLoad(root string, scopes []loadScope, pkgs []*packages.Package) bool {
+	if len(scopes) != 2 || scopes[1] != packageLoadScope("builtin") {
+		return false
+	}
+	module, ok := scopes[0].(moduleLoadScope)
+	if !ok || module.dir != root {
+		return false
+	}
+	var main bool
+	for _, pkg := range pkgs {
+		if len(packagesinternal.GetDepsErrors(pkg)) > 0 || len(pkg.Errors) > 0 || pkg.PkgPath == "" {
+			return false
+		}
+		if pkg.Module != nil && pkg.Module.Main && pkg.Module.Dir == root && len(pkg.GoFiles) > 0 {
+			main = true
+		}
+	}
+	return main
 }
 
 type moduleErrorMap struct {
@@ -360,11 +406,16 @@ func (m *moduleErrorMap) Error() string {
 // multiple modules in one config, so buildOverlay needs to filter overlays by
 // module.
 // TODO(rfindley): ^^ is this still true?
-func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packages.Config {
+func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) (*packages.Config, error) {
+	environment := s.view.Env()
+	overlays, err := s.buildOverlays(environment...)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &packages.Config{
 		Context:    ctx,
 		Dir:        s.view.root.Path(),
-		Env:        s.view.Env(),
+		Env:        environment,
 		BuildFlags: slices.Clone(s.view.folder.Options.BuildFlags),
 		Mode: packages.NeedName |
 			packages.NeedFiles |
@@ -377,7 +428,7 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
 			packages.LoadMode(packagesinternal.DepsErrors) |
 			packages.NeedForTest,
 		Fset:    nil, // we do our own parsing
-		Overlay: s.buildOverlays(),
+		Overlay: overlays,
 		Logf: func(format string, args ...any) {
 			if s.view.folder.Options.VerboseOutput {
 				event.Log(ctx, fmt.Sprintf(format, args...))
@@ -388,11 +439,52 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
 	if !allowNetwork {
 		cfg.Env = append(cfg.Env, "GOPROXY=off")
 	}
+	if sharing.enabled.Load() {
+		cfg.Mode |= packages.LoadMode(packagesinternal.TrySourceFiles)
+		if runtime.GOOS == "linux" && s.sequenceID == 0 {
+			cfg.BuildFlags = initialCgoFlags(cfg.BuildFlags, cfg.Env, s.view.folder.Env.GOFLAGS, runtime.GOMAXPROCS(0))
+		}
+	}
 	// We want to type check cgo code if go/types supports it.
 	if typesinternal.SetUsesCgo(&types.Config{}) {
 		cfg.Mode |= packages.LoadMode(packagesinternal.TypecheckCgo)
 	}
-	return cfg
+	return cfg, nil
+}
+
+// cmd/go counts a waiting compiler adapter as an active build action.
+// During a cold cgo load, allow another independent action to run while
+// the adapter checks inputs and waits for subprocesses. Limit the extra
+// parallelism to the private compiler profile and honor explicit limits.
+func initialCgoFlags(flags, env []string, goflags string, procs int) []string {
+	if procs < 3 || procs >= 12 || strings.Contains(goflags, "-p") {
+		return flags
+	}
+	for _, f := range flags {
+		key, _, _ := strings.Cut(f, "=")
+		if key == "-p" || key == "--p" {
+			return flags
+		}
+	}
+	var enabled, adapter, overridden bool
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "CGO_ENABLED":
+			enabled = value == "1"
+		case "GOPLSD_CGO_COMPILER_CC":
+			adapter = value != ""
+		case "GOMAXPROCS":
+			overridden = value != ""
+		}
+	}
+	if !enabled || !adapter || overridden {
+		return flags
+	}
+	return append(flags, "-p="+strconv.Itoa(min(12, 2*procs)))
 }
 
 // buildMetadata populates the updates map with metadata updates to

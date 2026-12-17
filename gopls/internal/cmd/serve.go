@@ -12,6 +12,8 @@ import (
 	"io"
 	"log"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +70,26 @@ func (s *serve) Run(ctx context.Context, args ...string) error {
 		return fmt.Errorf("-debug=%s implicitly binds all network interfaces; please use an explicit host such as 0.0.0.0 (all interfaces) or localhost (safer)", s.Debug)
 	}
 
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" && (!strings.HasPrefix(s.Address, "unix;") || s.Debug != "" || s.MCPAddress == "") {
+		return fmt.Errorf("private backend requires Unix LSP, authenticated MCP, and disabled debug")
+	}
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		handle, err := strconv.ParseUint(os.Getenv("GOPLSD_OWNER_FD"), 10, 64)
+		if err != nil || handle == 0 || uint64(uintptr(handle)) != handle || (runtime.GOOS != "windows" && handle != 3) {
+			return fmt.Errorf("private backend requires supervisor lifetime pipe")
+		}
+		owner := os.NewFile(uintptr(handle), "goplsd-owner")
+		if owner == nil {
+			return fmt.Errorf("private backend owner pipe unavailable")
+		}
+		info, err := owner.Stat()
+		if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			return fmt.Errorf("invalid private backend owner pipe")
+		}
+		// The writer is held only by the supervisor. EOF also covers an abrupt
+		// supervisor death; no PID lookup or orphan process adoption is needed.
+		go func() { _, _ = io.Copy(io.Discard, owner); _ = owner.Close(); os.Exit(0) }()
+	}
 	di := debug.GetInstance(ctx)
 	isDaemon := s.Address != ""
 	if di != nil {

@@ -53,6 +53,8 @@ import (
 
 	"golang.org/x/tools/go/types/objectpath"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/fingerprint"
 	"golang.org/x/tools/gopls/internal/util/frob"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
@@ -62,8 +64,15 @@ import (
 // types in a package in a form that permits assignability queries
 // without the type checker.
 type Index struct {
-	pkg     gobPackage
+	*Data
 	PkgPath metadata.PackagePath
+	files   []protocol.DocumentURI
+}
+
+// Data holds the part of an index that is independent of the checkout.
+// File numbers refer to the ordered compiled inputs of the package.
+type Data struct {
+	pkg gobPackage
 
 	// byObjectPath maps the object path of each method declared in
 	// this package to its position, for use by [Index.LocationOf].
@@ -76,20 +85,25 @@ type Index struct {
 	byObjectPath     map[string]gobPosition
 }
 
-// Decode decodes the given gob-encoded data as an Index.
-func Decode(pkgpath metadata.PackagePath, data []byte) *Index {
-	return &Index{pkg: packageCodec.Decode(data), PkgPath: pkgpath}
+// Bind resolves locations in mp, which must have the same ordered inputs
+// as the indexed package. The cached data may be in use by other worktrees.
+func (d *Data) Bind(mp *metadata.Package) *Index {
+	return &Index{Data: d, PkgPath: mp.PkgPath, files: mp.CompiledGoFiles}
 }
 
-// Encode encodes the receiver as gob-encoded data.
-func (index *Index) Encode() []byte {
-	return packageCodec.Encode(index.pkg)
+// Decode decodes the method sets of one package.
+func Decode(data []byte) *Data {
+	return &Data{pkg: packageCodec.Decode(data)}
 }
 
-// NewIndex returns a new index of method-set information for all
-// package-level types in the specified package.
-func NewIndex(enc *objectpath.Encoder, fset *token.FileSet, pkg *types.Package) *Index {
-	return new(indexBuilder).build(enc, fset, pkg)
+// Encode encodes the method sets of one package.
+func (d *Data) Encode() []byte {
+	return packageCodec.Encode(d.pkg)
+}
+
+// NewData indexes the method sets of all package-level types in pkg.
+func NewData(enc *objectpath.Encoder, fset *token.FileSet, pkg *types.Package, files []*parsego.File) *Data {
+	return new(indexBuilder).build(enc, fset, pkg, files)
 }
 
 // A Location records the extent of an identifier in byte-offset form.
@@ -251,8 +265,11 @@ func implements(x, y *gobMethodSet) bool {
 }
 
 func (index *Index) location(posn gobPosition) Location {
+	if posn.File == 0 {
+		return Location{} // promoted from another package
+	}
 	return Location{
-		Filename: index.pkg.Strings[posn.File],
+		Filename: index.files[posn.File-1].Path(),
 		Start:    posn.Offset,
 		End:      posn.Offset + posn.Len,
 	}
@@ -294,12 +311,19 @@ type indexBuilder struct {
 }
 
 // build adds to the index all package-level named types of the specified package.
-func (b *indexBuilder) build(enc *objectpath.Encoder, fset *token.FileSet, pkg *types.Package) *Index {
+func (b *indexBuilder) build(enc *objectpath.Encoder, fset *token.FileSet, pkg *types.Package, files []*parsego.File) *Data {
 	_ = b.string("") // 0 => ""
 
+	fileIndex := make(map[*token.File]int, len(files))
+	for i, f := range files {
+		fileIndex[f.Tok] = i + 1
+	}
 	objectPos := func(obj types.Object) gobPosition {
-		posn := safetoken.StartPosition(fset, obj.Pos())
-		return gobPosition{b.string(posn.Filename), posn.Offset, len(obj.Name())}
+		f := fset.File(obj.Pos())
+		if f == nil {
+			return gobPosition{}
+		}
+		return gobPosition{fileIndex[f], safetoken.Position(f, obj.Pos()).Offset, len(obj.Name())}
 	}
 
 	// setindexInfo sets the (Posn, PkgPath, ObjectPath) fields for each method declaration.
@@ -356,10 +380,7 @@ func (b *indexBuilder) build(enc *objectpath.Encoder, fset *token.FileSet, pkg *
 		}
 	}
 
-	return &Index{
-		pkg:     b.gobPackage,
-		PkgPath: metadata.PackagePath(pkg.Path()),
-	}
+	return &Data{pkg: b.gobPackage}
 }
 
 // string returns a small integer that encodes the string.
@@ -438,7 +459,7 @@ var packageCodec = frob.CodecFor[gobPackage]()
 
 // A gobPackage records the method set of each package-level type for a single package.
 type gobPackage struct {
-	Strings    []string // index of strings used by gobPosition.File, gobMethod.{Pkg,Object}Path
+	Strings    []string // interned type names, package paths, and object paths
 	MethodSets []*gobMethodSet
 }
 
@@ -470,7 +491,7 @@ type gobMethod struct {
 
 // A gobPosition records the file, offset, and length of an identifier.
 type gobPosition struct {
-	File        int // index into gobPackage.Strings
+	File        int // one-based compiled file number, or zero for no local position
 	Offset, Len int // in bytes
 }
 

@@ -396,15 +396,16 @@ func checkRenamable(obj types.Object, node ast.Node) error {
 	return nil
 }
 
-// editsToDocChanges converts a map of uris to arrays of text edits to a list of document changes.
-func editsToDocChanges(ctx context.Context, snapshot *cache.Snapshot, edits map[protocol.DocumentURI][]protocol.TextEdit) ([]protocol.DocumentChange, error) {
+// editsToDocChanges orders independent text edits by file so repeated rename
+// previews produce identical diffs. Preserve edit order within each file.
+func editsToDocChanges(ctx context.Context, source file.Source, edits map[protocol.DocumentURI][]protocol.TextEdit) ([]protocol.DocumentChange, error) {
 	var changes []protocol.DocumentChange
-	for uri, e := range edits {
-		fh, err := snapshot.ReadFile(ctx, uri)
+	for _, uri := range slices.Sorted(maps.Keys(edits)) {
+		fh, err := source.ReadFile(ctx, uri)
 		if err != nil {
 			return nil, err
 		}
-		changes = append(changes, protocol.DocumentChangeEdit(fh, e))
+		changes = append(changes, protocol.DocumentChangeEdit(fh, edits[uri]))
 	}
 	return changes, nil
 }

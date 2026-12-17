@@ -77,6 +77,12 @@ func Start() {
 // implementations that access the same entries many times.
 var memCache = lru.New[memKey, any](100 * 1e6)
 
+// ReleaseMemory discards the in-process cache. It leaves the disk cache
+// and pending writes intact. Concurrent readers can repopulate it.
+func ReleaseMemory() {
+	memCache.Clear()
+}
+
 type memKey struct {
 	kind string
 	key  [32]byte
@@ -120,6 +126,23 @@ func Bytes(data []byte) []byte { return data }
 // The returned value may be shared with other callers and must not be
 // mutated.
 func Get[T any](kind string, key [32]byte, decode func([]byte) T) (T, error) {
+	if v, ok := GetMemory(kind, key, decode); ok {
+		return v, nil
+	}
+	data, err := get(kind, key)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	result := decode(data)
+	memCache.Set(memKey{kind, key}, result, len(data))
+	return result, nil
+}
+
+// GetMemory is the memory-only part of [Get]. Callers walking dependency
+// graphs can stop at an available summary without serializing disk I/O.
+// The same decoded type and immutability rules apply as for Get.
+func GetMemory[T any](kind string, key [32]byte, decode func([]byte) T) (T, bool) {
 	var zero T
 	mk := memKey{kind, key}
 
@@ -129,7 +152,7 @@ func Get[T any](kind string, key [32]byte, decode func([]byte) T) (T, error) {
 	var data []byte
 	if v, ok := memCache.Get(mk); ok {
 		if t, ok := v.(T); ok {
-			return t, nil
+			return t, true
 		}
 		// Set stores the encoded bytes, so a hit may hold []byte rather
 		// than T until the first Get decodes and upgrades the entry.
@@ -142,15 +165,12 @@ func Get[T any](kind string, key [32]byte, decode func([]byte) T) (T, error) {
 			panic(fmt.Sprintf("filecache: kind %q used with multiple decoded types (got %T, want %T)", kind, v, zero))
 		}
 	} else {
-		var err error
-		if data, err = get(kind, key); err != nil {
-			return zero, err
-		}
+		return zero, false
 	}
 
 	result := decode(data)
 	memCache.Set(mk, result, len(data))
-	return result, nil
+	return result, true
 }
 
 // GetOrFatal retrieves from the cache like [Get], but if it
@@ -232,8 +252,18 @@ func get(kind string, key [32]byte) ([]byte, error) {
 // - faulty hardware.
 // See issue #67433.
 func Set(kind string, key [32]byte, value []byte) error {
-	memCache.Set(memKey{kind, key}, value, len(value))
+	return PrepareSet(kind, key, value)()
+}
 
+// PrepareSet makes an immutable value available in the bounded memory
+// cache immediately. Call the returned function once to persist it. The
+// memory entry is subject to the same eviction and write errors as [Set].
+func PrepareSet(kind string, key [32]byte, value []byte) func() error {
+	memCache.Set(memKey{kind, key}, value, len(value))
+	return func() error { return writeDisk(kind, key, value) }
+}
+
+func writeDisk(kind string, key [32]byte, value []byte) error {
 	// Set the active event to wake up the GC.
 	select {
 	case active <- struct{}{}:

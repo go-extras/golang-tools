@@ -42,6 +42,7 @@ func parseGoImpl(ctx context.Context, fset *token.FileSet, fh file.Handle, mode 
 		return nil, ctx.Err()
 	}
 	pgf, _ := parsego.Parse(ctx, fset, fh.URI(), content, mode, purgeFuncBodies) // ignore 'fixes'
+	sharing.parses.Add(1)
 	return pgf, nil
 }
 

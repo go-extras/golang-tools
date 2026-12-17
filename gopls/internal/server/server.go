@@ -41,7 +41,15 @@ import (
 // New creates an LSP server and binds it to handle incoming client
 // messages on the supplied stream.
 func New(session *cache.Session, client protocol.ClientCloser, options *settings.Options) protocol.Server {
-	const concurrentAnalyses = 1
+	return newServer(session, client, options, false)
+}
+
+// NewKeeper binds a private connection that reads diagnostics through MCP.
+func NewKeeper(session *cache.Session, client protocol.ClientCloser, options *settings.Options) protocol.Server {
+	return newServer(session, client, options, true)
+}
+
+func newServer(session *cache.Session, client protocol.ClientCloser, options *settings.Options, keeper bool) protocol.Server {
 	// If this assignment fails to compile after a protocol
 	// upgrade, it means that one or more new methods need new
 	// stub declarations in unimplemented.go.
@@ -51,12 +59,16 @@ func New(session *cache.Session, client protocol.ClientCloser, options *settings
 		changedFiles:        make(set.Set[protocol.DocumentURI]),
 		session:             session,
 		client:              client,
-		diagnosticsSema:     make(chan unit, concurrentAnalyses),
+		keeper:              keeper,
+		diagnosticsGate:     newDiagnosticsGate(cache.SharingEnabled()),
 		progress:            progress.NewTracker(client),
 		options:             options,
 		viewsToDiagnose:     make(map[*cache.View]uint64),
 	}
 	s.watchedFiles = newWatchedFileDebouncer(s.flushWatchedFiles)
+	if options.SynchronousWatchedFiles || os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		s.diskProgressCtx, s.stopDiskProgress = context.WithCancel(context.Background())
+	}
 	return s
 }
 
@@ -90,6 +102,7 @@ func (s serverState) String() string {
 // to accept(2), not to listen(2) as the name "server" might suggest.
 type server struct {
 	client protocol.ClientCloser
+	keeper bool
 
 	stateMu sync.Mutex
 	state   serverState
@@ -119,13 +132,17 @@ type server struct {
 	fileWatcher   filewatcher.Watcher
 
 	watchedFiles *watchedFileDebouncer
+	// An editor owns at most one outstanding watched-file progress report.
+	// The report is optional, independent of the snapshot update, and canceled
+	// at session shutdown even if the client never acknowledges its token.
+	diskProgressCtx     context.Context
+	stopDiskProgress    context.CancelFunc
+	diskProgressPending atomic.Bool
 
 	diagnosticsMu sync.Mutex // guards map and its values
 	diagnostics   map[protocol.DocumentURI]*fileDiagnostics
 
-	// diagnosticsSema limits the concurrency of diagnostics runs, which can be
-	// expensive.
-	diagnosticsSema chan unit
+	diagnosticsGate diagnosticsGate
 
 	progress *progress.Tracker
 

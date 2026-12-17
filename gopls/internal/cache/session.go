@@ -37,6 +37,9 @@ import (
 
 // NewSession creates a new gopls session with the given cache.
 func NewSession(ctx context.Context, c *Cache) *Session {
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		c.memoizedFS.invalidate()
+	}
 	index := atomic.AddInt64(&sessionIndex, 1)
 	s := &Session{
 		id:          strconv.FormatInt(index, 10),
@@ -45,6 +48,11 @@ func NewSession(ctx context.Context, c *Cache) *Session {
 		overlayFS:   newOverlayFS(c),
 		parseCache:  newParseCache(1 * time.Minute), // keep recently parsed files for a minute, to optimize typing CPU
 		viewMap:     make(map[protocol.DocumentURI]*View),
+	}
+	if sharing.enabled.Load() {
+		s.parseCache.disk = &c.diskParses
+		s.parseCache.symbols = c.symbols
+		s.parseCache.analysisSlots = c.analysisSlots
 	}
 	event.Log(ctx, "New session", KeyCreateSession.Of(s))
 	return s
@@ -240,6 +248,7 @@ func (s *Session) createView(ctx context.Context, def *viewDefinition) (*View, *
 	v := &View{
 		id:                   strconv.FormatInt(index, 10),
 		gocmdRunner:          s.gocmdRunner,
+		initialLists:         &s.cache.initialLists,
 		initialWorkspaceLoad: make(chan struct{}),
 		initializationSema:   make(chan struct{}, 1),
 		reloadSema:           make(chan struct{}, 1),
@@ -795,6 +804,16 @@ func (s *Session) ResetView(ctx context.Context, uri protocol.DocumentURI) (*Vie
 // broken state, which we should surface to the user, probably as a request to
 // restart gopls.
 func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modification) (map[*View][]protocol.DocumentURI, error) {
+	// Managed editors survive disk refresh. Invalidate shared disk memoization
+	// before reading new on-disk content, without replacing any session overlay.
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		for _, modification := range modifications {
+			if modification.OnDisk {
+				s.cache.memoizedFS.invalidate()
+				break
+			}
+		}
+	}
 	s.viewMu.Lock()
 	defer s.viewMu.Unlock()
 

@@ -790,6 +790,9 @@ func (s *server) Shutdown(ctx context.Context) error {
 		event.Log(ctx, "server shutdown without initialization")
 	}
 	if s.state != serverShutDown {
+		if s.stopDiskProgress != nil {
+			s.stopDiskProgress()
+		}
 		// Wait for the webserver (if any) to finish, and prevent future [server.getWeb]
 		// calls from starting a new webserver after shutdown.
 		s.webOnce.Do(func() {

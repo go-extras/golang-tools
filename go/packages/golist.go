@@ -392,6 +392,9 @@ type jsonPackage struct {
 	Module            *Module
 	ForTest           string // q in a "p [q.test]" package, else ""
 	DepOnly           bool
+	Incomplete        bool
+	TestImports       []string
+	XTestImports      []string
 
 	Error      *packagesinternal.PackageError
 	DepsErrors []*packagesinternal.PackageError
@@ -421,8 +424,61 @@ func (state *golistState) createDriverResponse(words ...string) (*DriverResponse
 	if err != nil {
 		return nil, err
 	}
-	buf, err := state.invokeGo("list", golistargs(state.cfg, words, goVersion)...)
+	return state.listPackages(words, goVersion, canUseSourceFiles(state.cfg, goVersion))
+}
+
+// In Go 1.27, -compiled builds an action graph and reads the build cache
+// even for ordinary Go packages. Only the shared engine requests this
+// shortcut, with an explicit target environment and no source overlays.
+func canUseSourceFiles(cfg *Config, goVersion int) bool {
+	const required = trySourceFiles | NeedFiles | NeedCompiledGoFiles | NeedImports | NeedDeps | needInternalDepsErrors
+	if cfg.Mode&required != required || goVersion != 27 || len(cfg.Overlay) != 0 ||
+		cfg.Mode&(NeedExportFile|NeedSyntax|NeedTypes|NeedTypesInfo) != 0 {
+		return false
+	}
+	var cgo, goenv, flags, experiment string
+	for _, entry := range cfg.Env {
+		switch key, value, _ := strings.Cut(entry, "="); key {
+		case "CGO_ENABLED":
+			cgo = value
+		case "GOENV":
+			goenv = value
+		case "GOFLAGS":
+			flags = value
+		case "GOEXPERIMENT":
+			experiment = value
+		}
+	}
+	if cgo != "0" || goenv != "off" || experiment != "" {
+		return false
+	}
+	for _, flag := range append(strings.Fields(flags), cfg.BuildFlags...) {
+		if flag != "-mod=readonly" && flag != "-mod=vendor" && !strings.HasPrefix(flag, "-tags=") {
+			return false
+		}
+	}
+	return true
+}
+
+// cmd/go adds implicit imports for cgo, SWIG and the SIMD bridge.
+// Retry the whole query so test variants and their edges stay consistent.
+func (p *jsonPackage) needsCompilerInputs() bool {
+	return p.Incomplete || p.Error != nil || len(p.DepsErrors) > 0 ||
+		len(p.CgoFiles)+len(p.SwigFiles)+len(p.SwigCXXFiles) > 0 ||
+		slices.Contains(p.Imports, "simd") || slices.Contains(p.TestImports, "simd") || slices.Contains(p.XTestImports, "simd")
+}
+
+func (state *golistState) listPackages(words []string, goVersion int, sourceFiles bool) (*DriverResponse, error) {
+	query := words
+	work := sourceFiles && canListWork(state.cfg, words)
+	if work {
+		query = []string{"work", "builtin"}
+	}
+	buf, err := state.invokeGo("list", golistargs(state.cfg, query, goVersion, sourceFiles)...)
 	if err != nil {
+		if work && state.cfg.Context.Err() == nil {
+			return state.listPackages(words, goVersion, false)
+		}
 		return nil, err
 	}
 
@@ -437,6 +493,14 @@ func (state *golistState) createDriverResponse(words ...string) (*DriverResponse
 		p := new(jsonPackage)
 		if err := dec.Decode(p); err != nil {
 			return nil, fmt.Errorf("JSON decoding failed: %v", err)
+		}
+		if sourceFiles {
+			if p.needsCompilerInputs() {
+				return state.listPackages(words, goVersion, false)
+			}
+			if len(p.CompiledGoFiles) == 0 {
+				p.CompiledGoFiles = p.GoFiles
+			}
 		}
 
 		if p.ImportPath == "" {
@@ -559,6 +623,7 @@ func (state *golistState) createDriverResponse(words ...string) (*DriverResponse
 			IgnoredFiles:    absJoin(p.Dir, p.IgnoredGoFiles, p.IgnoredOtherFiles),
 			ForTest:         p.ForTest,
 			depsErrors:      p.DepsErrors,
+			sourceList:      sourceFiles,
 			Module:          p.Module,
 		}
 
@@ -714,6 +779,10 @@ func (state *golistState) createDriverResponse(words ...string) (*DriverResponse
 		pkgs[pkg.ID] = pkg
 	}
 
+	if work && !state.workCoversModule(seen) {
+		return state.listPackages(words, goVersion, false)
+	}
+
 	for id, errs := range additionalErrors {
 		if p, ok := pkgs[id]; ok {
 			p.Errors = append(p.Errors, errs...)
@@ -813,7 +882,7 @@ func absJoin(dir string, fileses ...[]string) (res []string) {
 	return res
 }
 
-func jsonFlag(cfg *Config, goVersion int) string {
+func jsonFlag(cfg *Config, goVersion int, sourceFiles bool) string {
 	if goVersion < 19 {
 		return "-json"
 	}
@@ -861,6 +930,13 @@ func jsonFlag(cfg *Config, goVersion int) string {
 	if cfg.Mode&needInternalDepsErrors != 0 {
 		addFields("DepsErrors")
 	}
+	if sourceFiles {
+		addFields("Incomplete")
+		if cfg.Tests {
+			// needsCompilerInputs checks the imports of test files too.
+			addFields("TestImports", "XTestImports")
+		}
+	}
 	if cfg.Mode&NeedModule != 0 {
 		addFields("Module")
 	}
@@ -876,11 +952,11 @@ func jsonFlag(cfg *Config, goVersion int) string {
 	return "-json=" + strings.Join(fields, ",")
 }
 
-func golistargs(cfg *Config, words []string, goVersion int) []string {
+func golistargs(cfg *Config, words []string, goVersion int, sourceFiles bool) []string {
 	const findFlags = NeedImports | NeedTypes | NeedSyntax | NeedTypesInfo
 	fullargs := []string{
-		"-e", jsonFlag(cfg, goVersion),
-		fmt.Sprintf("-compiled=%t", cfg.Mode&(NeedCompiledGoFiles|NeedSyntax|NeedTypes|NeedTypesInfo|NeedTypesSizes) != 0),
+		"-e", jsonFlag(cfg, goVersion, sourceFiles),
+		fmt.Sprintf("-compiled=%t", !sourceFiles && cfg.Mode&(NeedCompiledGoFiles|NeedSyntax|NeedTypes|NeedTypesInfo|NeedTypesSizes) != 0),
 		fmt.Sprintf("-test=%t", cfg.Tests),
 		fmt.Sprintf("-export=%t", usesExportData(cfg)),
 		fmt.Sprintf("-deps=%t", cfg.Mode&NeedImports != 0),

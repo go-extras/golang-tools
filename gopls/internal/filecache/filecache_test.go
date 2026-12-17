@@ -26,6 +26,60 @@ import (
 	"golang.org/x/tools/internal/testenv"
 )
 
+func TestGetMemory(t *testing.T) {
+	key := uniqueKey()
+	const kind = "TestGetMemory"
+	calls := 0
+	decode := func(data []byte) string { calls++; return string(data) }
+	if _, ok := filecache.GetMemory(kind, key, decode); ok || calls != 0 {
+		t.Fatal("decoded a missing value")
+	}
+	persist := filecache.PrepareSet(kind, key, []byte("first"))
+	for range 2 {
+		if s, ok := filecache.GetMemory(kind, key, decode); !ok || s != "first" || calls != 1 {
+			t.Fatalf("memory hit = %q, %t with %d decodes", s, ok, calls)
+		}
+	}
+	if err := persist(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := filecache.Get(kind, key, decode); err != nil || s != "first" || calls != 1 {
+		t.Fatalf("Get after memory hit = %q, %v with %d decodes", s, err, calls)
+	}
+	if _, ok := filecache.GetMemory("different", key, decode); ok {
+		t.Fatal("cache hit for a different kind")
+	}
+}
+
+func TestReleaseWithPendingWrite(t *testing.T) {
+	key := uniqueKey()
+	const kind = "TestReleaseWithPendingWrite"
+	persist := filecache.PrepareSet(kind, key, []byte("result"))
+	live, ok := filecache.GetMemory(kind, key, filecache.Bytes)
+	if !ok || string(live) != "result" {
+		t.Fatal("missing pending result")
+	}
+	filecache.ReleaseMemory()
+	if _, ok := filecache.GetMemory(kind, key, filecache.Bytes); ok {
+		t.Fatal("release retained a pending result")
+	}
+	if err := persist(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := filecache.Get(kind, key, filecache.Bytes)
+	if err != nil || !bytes.Equal(live, got) || string(live) != "result" {
+		t.Fatalf("after release: %q, %v", got, err)
+	}
+	filecache.ReleaseMemory()
+	if _, ok := filecache.GetMemory(kind, key, filecache.Bytes); ok {
+		t.Fatal("release retained a decoded result")
+	}
+	got, err = filecache.Get(kind, key, filecache.Bytes)
+	if err != nil || !bytes.Equal(live, got) {
+		t.Fatalf("disk reload: %q, %v", got, err)
+	}
+}
+
 func TestBasics(t *testing.T) {
 	const kind = "TestBasics"
 	key := uniqueKey() // never used before

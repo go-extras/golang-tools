@@ -8,6 +8,7 @@ package packagesinternal
 import "fmt"
 
 var GetDepsErrors = func(p any) []*PackageError { return nil }
+var FromSourceList = func(p any) bool { return false }
 
 type PackageError struct {
 	ImportStack []string // shortest path from package named on command line to this one
@@ -20,4 +21,5 @@ func (err PackageError) String() string {
 }
 
 var TypecheckCgo int
-var DepsErrors int // must be set as a LoadMode to call GetDepsErrors
+var DepsErrors int     // must be set as a LoadMode to call GetDepsErrors
+var TrySourceFiles int // allow the shared engine to try a pure Go metadata load

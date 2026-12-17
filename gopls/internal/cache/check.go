@@ -15,6 +15,8 @@ import (
 	"go/scanner"
 	"go/token"
 	"go/types"
+	"io"
+	"math/bits"
 	"regexp"
 	"runtime"
 	"slices"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"golang.org/x/mod/module"
 	"golang.org/x/sync/errgroup"
@@ -65,6 +68,20 @@ type typeCheckBatch struct {
 	// persistent.Map used to store handles on the snapshot.
 	handleMu sync.Mutex
 	_handles map[PackageID]*packageHandle
+
+	// A temporary failure reading an import is not part of the source
+	// identity. Propagate it to importers even when go/types recovers
+	// enough to supply a partial package to this request.
+	importFailures sync.Map // PackageID -> error
+
+	previousImports weak.Pointer[typeCheckBatch]
+	startImports    sync.Once
+	importFailed    atomic.Bool
+
+	// Shared cores outlive this batch. Publish completion through a separate
+	// flag so they don't keep the batch or its package handles alive.
+	complete  *atomic.Bool
+	relocated sync.Map // positionKey -> func() *token.FileSet
 
 	parseCache       *parseCache
 	fset             *token.FileSet                          // describes all parsed or imported files
@@ -205,7 +222,7 @@ func (s *Snapshot) forEachPackage(ctx context.Context, ids []PackageID, pre preT
 	}
 	post2 := func(i int, pkg *Package) {
 		id := pkg.metadata.ID
-		if ph := handles[id]; ph.isOpen && ph.state < validPackage {
+		if ph := handles[id]; ph.isOpen && ph.state < validPackage && b.importFailure(id) == nil {
 			// Cache open type checked packages.
 			ph = ph.clone()
 			ph.pkgData = &packageData{
@@ -240,6 +257,9 @@ func (s *Snapshot) acquireTypeChecking() (*typeCheckBatch, func()) {
 	if s.batch == nil {
 		assert(s.batchRef == 0, "miscounted type checking")
 		s.batch = newTypeCheckBatch(s.view.parseCache, s.view.typ == GoPackagesDriverView)
+		if bits.UintSize == 64 && sharing.enabled.Load() {
+			s.batch.previousImports = s.lastImports
+		}
 	}
 	s.batchRef++
 
@@ -249,6 +269,15 @@ func (s *Snapshot) acquireTypeChecking() (*typeCheckBatch, func()) {
 		assert(s.batchRef > 0, "miscounted type checking 2")
 		s.batchRef--
 		if s.batchRef == 0 {
+			s.batch.complete.Store(true)
+			// Only the last user can pass on a finished import graph.
+			// A batch served entirely from caches leaves the slot alone.
+			if b := s.batch; bits.UintSize == 64 && sharing.enabled.Load() && len(b.importPackages.cache) > 0 {
+				s.lastImports = weak.Pointer[typeCheckBatch]{}
+				if !b.importFailed.Load() {
+					s.lastImports = weak.Make(b)
+				}
+			}
 			s.batch = nil
 		}
 	}
@@ -261,6 +290,7 @@ func (s *Snapshot) acquireTypeChecking() (*typeCheckBatch, func()) {
 func newTypeCheckBatch(parseCache *parseCache, gopackagesdriver bool) *typeCheckBatch {
 	return &typeCheckBatch{
 		_handles:         make(map[PackageID]*packageHandle),
+		complete:         new(atomic.Bool),
 		parseCache:       parseCache,
 		fset:             fileSetWithBase(reservedForParsing),
 		cpulimit:         make(chan unit, runtime.GOMAXPROCS(0)),
@@ -269,6 +299,10 @@ func newTypeCheckBatch(parseCache *parseCache, gopackagesdriver bool) *typeCheck
 		gopackagesdriver: gopackagesdriver,
 	}
 }
+
+// Bound the fan-out of a single query against the shared result caches.
+// Dependencies run independently of this queue.
+const sharedQueryWorkers = 8
 
 // query executes a traversal of package information in the given typeCheckBatch.
 // For each package in importIDs, the package will be loaded "for import" (sans
@@ -285,11 +319,31 @@ func newTypeCheckBatch(parseCache *parseCache, gopackagesdriver bool) *typeCheck
 func (b *typeCheckBatch) query(ctx context.Context, syntaxIDs []PackageID, pre preTypeCheck, post postTypeCheck, handles map[PackageID]*packageHandle) error {
 	b.addHandles(handles)
 
-	// Start a single goroutine for each requested package.
-	//
-	// Other packages are reached recursively, and will not be evaluated if they
-	// are not needed.
+	// Most packages in a second workspace are hits in pre. Thousands of
+	// runnable goroutines contending for the same cache can delay the few
+	// misses and the clients of other workspaces. Keep direct type checks
+	// and smaller requests on the usual one-goroutine-per-package path.
 	var g errgroup.Group
+	if pre != nil && sharing.enabled.Load() && len(syntaxIDs) > sharedQueryWorkers {
+		var next atomic.Int64
+		for range sharedQueryWorkers {
+			g.Go(func() error {
+				for {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					i := int(next.Add(1) - 1)
+					if i >= len(syntaxIDs) {
+						return nil
+					}
+					if err := b.handleSyntaxPackage(ctx, i, syntaxIDs[i], pre, post); err != nil {
+						return err
+					}
+				}
+			})
+		}
+		return g.Wait()
+	}
 	for i, id := range syntaxIDs {
 		g.Go(func() error {
 			if ctx.Err() != nil {
@@ -303,6 +357,50 @@ func (b *typeCheckBatch) query(ctx context.Context, syntaxIDs []PackageID, pre p
 
 // TODO(rfindley): re-order the declarations below to read better from top-to-bottom.
 
+func (b *typeCheckBatch) importFailure(id PackageID) error {
+	failure, _ := b.importFailures.Load(id)
+	err, _ := failure.(error)
+	return err
+}
+
+func (b *typeCheckBatch) importFor(ctx context.Context, parent, id PackageID) (*types.Package, error) {
+	pkg, err := b.getImportPackage(ctx, id)
+	if err != nil {
+		// The future hands a canceled computation to a live caller.
+		// That caller may still produce a complete result in this batch.
+		if ctx.Err() == nil {
+			b.importFailures.Store(parent, err)
+		}
+	} else if failure := b.importFailure(id); failure != nil {
+		b.importFailures.Store(parent, failure)
+	}
+	return pkg, err
+}
+
+// reuseImports transfers the entire import graph between successive batches
+// on one immutable snapshot. Selecting packages individually could mix two
+// instances of a named type. The snapshot only adds metadata for new IDs,
+// so existing IDs have the same meaning as in overlapping requests.
+//
+// Only the first import pays for copying positions. Imports use the upper
+// range of the file set on 64-bit systems. Keep syntax positions, handles,
+// pending checks and the completed file set itself private to each batch.
+func (b *typeCheckBatch) reuseImports() {
+	previous := b.previousImports.Value()
+	if previous == nil {
+		return
+	}
+	var files []*token.File
+	previous.fset.Iterate(func(f *token.File) bool {
+		if f.Base() >= reservedForParsing {
+			files = append(files, f)
+		}
+		return true
+	})
+	b.fset.AddExistingFiles(files...)
+	b.importPackages = previous.importPackages
+}
+
 // getImportPackage returns the *types.Package to use for importing the
 // package referenced by id.
 //
@@ -310,7 +408,8 @@ func (b *typeCheckBatch) query(ctx context.Context, syntaxIDs []PackageID, pre p
 // where id is in the set of requested IDs), a package loaded from export data,
 // or a package type-checked for import only.
 func (b *typeCheckBatch) getImportPackage(ctx context.Context, id PackageID) (pkg *types.Package, err error) {
-	return b.importPackages.get(ctx, id, func(ctx context.Context) (*types.Package, error) {
+	b.startImports.Do(b.reuseImports)
+	pkg, err = b.importPackages.get(ctx, id, func(ctx context.Context) (*types.Package, error) {
 		ph := b.getHandle(id)
 
 		// "unsafe" cannot be imported or type-checked.
@@ -325,12 +424,18 @@ func (b *typeCheckBatch) getImportPackage(ctx context.Context, id PackageID) (pk
 			return types.Unsafe, nil
 		}
 
-		if data, ok := filecache.GetOrFatal(exportDataKind, ph.key, filecache.Bytes); ok {
-			return b.importPackage(ctx, ph.mp, data)
+		if data, rename, ok := loadTypeExport(ph); ok {
+			sharing.exportHits.Add(1)
+			return b.importPackage(ctx, ph.mp, data, rename)
 		}
 		// No cached export data (or hit error): type-check as fast as possible.
 		return b.checkPackageForImport(ctx, ph)
 	})
+	if err != nil {
+		// A transient read or decode failure must not survive this batch.
+		b.importFailed.Store(true)
+	}
+	return pkg, err
 }
 
 // handleSyntaxPackage handles one package from the ids slice.
@@ -365,6 +470,28 @@ func (b *typeCheckBatch) handleSyntaxPackage(ctx context.Context, i int, id Pack
 // getPackage type checks one [Package] in the batch.
 func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Package, error) {
 	return b.syntaxPackages.get(ctx, ph.mp.ID, func(ctx context.Context) (*Package, error) {
+		share := ph.shareable && sharing.enabled.Load()
+		if share {
+			core, release, err := claimSharedCheck(ctx, ph.sharedKey)
+			if err != nil {
+				return nil, err
+			}
+			if release != nil {
+				defer release()
+			}
+			if core != nil {
+				p, err := b.bindSharedPackage(ctx, core, ph)
+				if err == nil {
+					go storePackageResults(ctx, ph, p, &b.encoder)
+					return p, nil
+				}
+				event.Error(ctx, "binding a shared package", err, label.Package.Of(string(ph.mp.ID)))
+				// Check the package without sharing it; the shared result
+				// stays registered for others.
+				share = false
+			}
+		}
+
 		// Wait for predecessors.
 		// Record imports of this package to avoid redundant work in typesConfig.
 		imports := make(map[PackagePath]*types.Package)
@@ -380,7 +507,7 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 			var g errgroup.Group
 			for depPath, depID := range ph.mp.DepsByPkgPath {
 				g.Go(func() error {
-					imp, err := b.getImportPackage(ctx, depID)
+					imp, err := b.importFor(ctx, ph.mp.ID, depID)
 					if err == nil {
 						impMu.Lock()
 						imports[depPath] = imp
@@ -417,6 +544,12 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 		if err != nil {
 			return nil, err // e.g. I/O error, cancelled
 		}
+		if b.importFailure(ph.mp.ID) != nil {
+			return p, nil // leave the partial result in this batch
+		}
+		if share {
+			registerSharedCore(ph.sharedKey, p.pkg, ph.shareRoot, b.complete)
+		}
 
 		// Update caches.
 		go storePackageResults(ctx, ph, p, &b.encoder) // ...and write all packages to disk
@@ -428,26 +561,49 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 // file cache.
 // The context is used only for logging; cancellation does not affect the operation.
 func storePackageResults(ctx context.Context, ph *packageHandle, p *Package, enc *objectpath.Encoder) {
-	toCache := map[string][]byte{
-		xrefsKind:       p.pkg.xrefs(enc).Encode(),
-		methodSetsKind:  p.pkg.methodsets(enc).Encode(),
-		testsKind:       p.pkg.tests().Encode(),
-		diagnosticsKind: encodeDiagnostics(p.pkg.diagnostics),
+	store := func(kind string, key file.Hash, data []byte) {
+		if err := filecache.Set(kind, key, data); err != nil {
+			event.Error(ctx, fmt.Sprintf("storing %s data for %s", kind, ph.mp.ID), err)
+		}
+	}
+	// Only a successful check is location independent. Even when converting
+	// an error to a diagnostic failed, keep that result checkout-local.
+	diagKind, diagKey := diagnosticsKind, ph.key
+	shared := ph.shareable && sharing.enabled.Load()
+	if shared && len(p.pkg.parseErrors) == 0 && len(p.pkg.typeErrors) == 0 && len(p.pkg.diagnostics) == 0 {
+		diagKind, diagKey = sharedCleanKind, ph.sharedResultKey
+	}
+
+	// The batch that checked the package publishes all shared results.
+	// Re-encoding the export in every sibling would replace its original
+	// root. Only diagnostics with checkout-specific positions need a write.
+	if core := p.pkg.shared; shared && core != nil && core.pkg != p.pkg {
+		if diagKind == diagnosticsKind {
+			store(diagKind, diagKey, encodeDiagnostics(p.pkg.diagnostics))
+		}
+		return
+	}
+
+	xrefKind, xrefKey := indexCacheKey(ph, xrefsKind, sharedXrefsKind)
+	methodKind, methodKey := indexCacheKey(ph, methodSetsKind, sharedMethodSetsKind)
+	testKind, testKey := indexCacheKey(ph, testsKind, sharedTestsKind)
+	toCache := []struct {
+		kind string
+		key  file.Hash
+		data []byte
+	}{
+		{xrefKind, xrefKey, p.pkg.xrefs(enc).Encode()},
+		{methodKind, methodKey, p.pkg.methodsets(enc).Encode()},
+		{testKind, testKey, p.pkg.tests().Encode()},
+		{diagKind, diagKey, encodeDiagnostics(p.pkg.diagnostics)},
 	}
 
 	if p.metadata.PkgPath != "unsafe" { // unsafe cannot be exported
-		exportData, err := exportdata.Encode(p.pkg.fset, p.pkg.types, exportdata.EncodeOptions{Shallow: true})
-		if err != nil {
-			bug.Reportf("exporting package %v: %v", p.metadata.ID, err)
-		} else {
-			toCache[exportDataKind] = exportData
-		}
+		storeTypeExport(ctx, ph, p.pkg.fset, p.pkg.types)
 	}
 
-	for kind, data := range toCache {
-		if err := filecache.Set(kind, ph.key, data); err != nil {
-			event.Error(ctx, fmt.Sprintf("storing %s data for %s", kind, ph.mp.ID), err)
-		}
+	for _, result := range toCache {
+		store(result.kind, result.key, result.data)
 	}
 }
 
@@ -462,7 +618,7 @@ func (b *typeCheckBatch) Metadata(id PackageID) *metadata.Package {
 
 // importPackage loads the given package from its export data in p.exportData
 // (which must already be populated).
-func (b *typeCheckBatch) importPackage(ctx context.Context, mp *metadata.Package, data []byte) (*types.Package, error) {
+func (b *typeCheckBatch) importPackage(ctx context.Context, mp *metadata.Package, data []byte, rename func(string) string) (*types.Package, error) {
 	ctx, done := event.Start(ctx, "cache.typeCheckBatch.importPackage", label.Package.Of(string(mp.ID)))
 	defer done()
 
@@ -552,7 +708,7 @@ func (b *typeCheckBatch) importPackage(ctx context.Context, mp *metadata.Package
 					return nil, fmt.Errorf("inconsistent metadata during import: for package path %q, found both IDs %q and %q", item.Path, id, alt)
 				}
 				var err error
-				pkg, err = b.getImportPackage(ctx, id)
+				pkg, err = b.importFor(ctx, mp.ID, id)
 				if err != nil {
 					return nil, err
 				}
@@ -582,7 +738,7 @@ func (b *typeCheckBatch) importPackage(ctx context.Context, mp *metadata.Package
 		return nil, ctx.Err()
 	}
 
-	imported, err := exportdata.Decode(b.fset, string(mp.PkgPath), data, getPackages, exportdata.DecodeOptions{})
+	imported, err := exportdata.Decode(b.fset, string(mp.PkgPath), data, getPackages, exportdata.DecodeOptions{RenameFile: rename})
 	if err != nil {
 		return nil, fmt.Errorf("import failed for %q: %v", mp.ID, err)
 	}
@@ -594,6 +750,7 @@ func (b *typeCheckBatch) importPackage(ctx context.Context, mp *metadata.Package
 func (b *typeCheckBatch) checkPackageForImport(ctx context.Context, ph *packageHandle) (*types.Package, error) {
 	ctx, done := event.Start(ctx, "cache.typeCheckBatch.checkPackageForImport", label.Package.Of(string(ph.mp.ID)))
 	defer done()
+	sharing.importChecks.Add(1)
 
 	onError := func(e error) {
 		// Ignore errors for exporting.
@@ -649,17 +806,9 @@ func (b *typeCheckBatch) checkPackageForImport(ctx context.Context, ph *packageH
 	}
 
 	// Asynchronously record export data.
-	go func() {
-		exportData, err := exportdata.Encode(b.fset, pkg, exportdata.EncodeOptions{Shallow: true})
-		if err != nil {
-			// Internal error (issue #71067).
-			event.Error(ctx, "encoding export data failed", err, label.Package.Of(string(ph.mp.ID)))
-			return
-		}
-		if err := filecache.Set(exportDataKind, ph.key, exportData); err != nil {
-			event.Error(ctx, fmt.Sprintf("storing export data for %s", ph.mp.ID), err)
-		}
-	}()
+	if b.importFailure(ph.mp.ID) == nil {
+		go storeTypeExport(ctx, ph, b.fset, pkg)
+	}
 	return pkg, nil
 }
 
@@ -904,6 +1053,13 @@ type packageHandle struct {
 	isOpen bool
 	// localKey is a hash of localInputs.
 	localKey file.Hash
+	// shareRoot is the view folder that shared keys are relative to, and
+	// sharedLocalKey hashes localInputs with paths relative to it. shareable
+	// reports whether the package can be relocated at all; if not,
+	// sharedLocalKey equals localKey.
+	shareRoot      protocol.DocumentURI
+	sharedLocalKey file.Hash
+	shareable      bool
 	// refs is the result of syntactic dependency analysis produced by the
 	// typerefs package. Derived from localInputs.
 	refs map[string][]typerefs.Symbol
@@ -923,6 +1079,13 @@ type packageHandle struct {
 	// It includes the all bits of the transitive closure of
 	// dependencies's sources.
 	key file.Hash
+	// sharedKey identifies the package and all its dependencies
+	// independently of the worktree; see shared.go.
+	sharedKey file.Hash
+	// sharedResultKey is the worktree-relative counterpart of key.
+	// Only use it where an ordinary batch would use key for a serialized
+	// result. A live package still needs the entire closure in sharedKey.
+	sharedResultKey file.Hash
 
 	// pkgData caches data derived from type checking the package.
 	// This data is set during [Snapshot.forEachPackage], and may be partially
@@ -957,50 +1120,17 @@ func (s *Snapshot) getPackageHandles(ctx context.Context, ids []PackageID) (map[
 	//
 	// On the first pass, build up a bidirectional graph of handle nodes, and collect leaves.
 	// Then build package handles from bottom up.
+	meta := s.MetadataGraph()
 	b := &packageHandleBuilder{
 		s:              s,
+		byFile:         meta.ForFile,
 		transitiveRefs: make(map[typerefs.IndexID]*partialRefs),
 		nodes:          make(map[typerefs.IndexID]*handleNode),
 	}
 
-	meta := s.MetadataGraph()
-
-	var leaves []*handleNode
-	var makeNode func(*handleNode, PackageID) *handleNode
-	makeNode = func(from *handleNode, id PackageID) *handleNode {
-		idxID := s.view.pkgIndex.IndexID(id)
-		n, ok := b.nodes[idxID]
-		if !ok {
-			mp := meta.Packages[id]
-			if mp == nil {
-				panic(fmt.Sprintf("nil metadata for %q", id))
-			}
-			n = &handleNode{
-				mp:              mp,
-				idxID:           idxID,
-				unfinishedSuccs: int32(len(mp.DepsByPkgPath)),
-			}
-			if n.unfinishedSuccs == 0 {
-				leaves = append(leaves, n)
-			} else {
-				n.succs = make(map[PackageID]*handleNode, n.unfinishedSuccs)
-			}
-			b.nodes[idxID] = n
-			for _, depID := range mp.DepsByPkgPath {
-				n.succs[depID] = makeNode(n, depID)
-			}
-		}
-		// Add edge from predecessor.
-		if from != nil {
-			n.preds = append(n.preds, from)
-		}
-		return n
-	}
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		makeNode(nil, id)
+	leaves, err := b.collect(ctx, meta, ids)
+	if err != nil {
+		return nil, err
 	}
 
 	g, ctx := errgroup.WithContext(ctx)
@@ -1057,12 +1187,82 @@ func (s *Snapshot) getPackageHandles(ctx context.Context, ids []PackageID) (map[
 type packageHandleBuilder struct {
 	s *Snapshot
 
+	// Only files shared by package variants need their declaration syntax
+	// more than once. Keep it until this graph traversal finishes.
+	byFile        map[protocol.DocumentURI][]*metadata.Package
+	variantSyntax sync.Map // file.Identity -> func() *parsego.File
+
 	// nodes are assembled synchronously.
 	nodes map[typerefs.IndexID]*handleNode
 
 	// transitiveRefs is incrementally evaluated as package handles are built.
 	transitiveRefsMu sync.Mutex
 	transitiveRefs   map[typerefs.IndexID]*partialRefs // see getTransitiveRefs
+}
+
+// collect builds the dependency graph and returns the first nodes that
+// need evaluation. A warm edit often invalidates just a few packages. Read
+// the snapshot's persistent map once and finish intact subgraphs here, so
+// we don't launch a worker and take two locks for every cached package.
+func (b *packageHandleBuilder) collect(ctx context.Context, meta *metadata.Graph, ids []PackageID) ([]*handleNode, error) {
+	var lookup func(PackageID) (*packageHandle, bool)
+	if sharing.enabled.Load() {
+		b.s.mu.Lock()
+		cached := b.s.packages.Clone()
+		b.s.mu.Unlock()
+		defer cached.Destroy()
+		lookup = cached.Get
+	}
+
+	var leaves []*handleNode
+	var makeNode func(*handleNode, PackageID) *handleNode
+	makeNode = func(from *handleNode, id PackageID) *handleNode {
+		idxID := b.s.view.pkgIndex.IndexID(id)
+		n, ok := b.nodes[idxID]
+		if !ok {
+			mp := meta.Packages[id]
+			if mp == nil {
+				panic(fmt.Sprintf("nil metadata for %q", id))
+			}
+			n = &handleNode{
+				mp:              mp,
+				idxID:           idxID,
+				unfinishedSuccs: int32(len(mp.DepsByPkgPath)),
+			}
+			if n.unfinishedSuccs != 0 {
+				n.succs = make(map[PackageID]*handleNode, n.unfinishedSuccs)
+			}
+			b.nodes[idxID] = n
+			for _, depID := range mp.DepsByPkgPath {
+				dep := makeNode(n, depID)
+				n.succs[depID] = dep
+				if dep.ph != nil {
+					n.unfinishedSuccs--
+				}
+			}
+			if n.unfinishedSuccs == 0 {
+				if lookup != nil {
+					if ph, hit := lookup(id); hit && ph.mp == mp && ph.state >= validKey {
+						n.ph = ph
+						return n
+					}
+				}
+				leaves = append(leaves, n)
+			}
+		}
+		// Only unfinished nodes need to notify predecessors.
+		if from != nil && n.ph == nil {
+			n.preds = append(n.preds, from)
+		}
+		return n
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		makeNode(nil, id)
+	}
+	return leaves, ctx.Err()
 }
 
 // A handleNode represents a to-be-computed packageHandle within a graph of
@@ -1244,7 +1444,7 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 		if err != nil {
 			return err
 		}
-		refs, err := b.s.typerefs(ctx, n.mp, inputs.compiledGoFiles)
+		refs, err := b.typerefs(ctx, n.mp, inputs.compiledGoFiles)
 		if err != nil {
 			return err
 		}
@@ -1265,6 +1465,8 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 			ph.pkgData = nil
 		}
 		ph.localKey = localPackageKey(inputs)
+		ph.shareRoot = b.s.view.folder.Dir
+		ph.sharedLocalKey, ph.shareable = sharedLocalPackageKey(inputs, ph.shareRoot)
 		ph.refs = refs
 		ph.state = validLocalData
 		localKeyChanged = ph.localKey != prevLocalKey
@@ -1353,12 +1555,28 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 			reachablePaths[i] = string(dh.ph.mp.PkgPath)
 		}
 		depHasher.Sum(ph.key[:0])
+		if ph.shareable {
+			// Project the same reachable inputs into relative paths. For
+			// dependencies outside the checkout sharedLocalKey already
+			// includes their absolute paths. Include the compiled file
+			// order, as serialized indexes use file numbers.
+			depHasher.Reset()
+			depHasher.Write(ph.sharedLocalKey[:])
+			for _, dh := range reachableNodes {
+				depHasher.Write(dh.ph.sharedLocalKey[:])
+			}
+			depHasher.Sum(ph.sharedResultKey[:0])
+		}
 		ph.reachable = bloom.NewFilter(reachablePaths)
 		ph.state = validKey
 		keyChanged = ph.key != prevKey
 	}
 
 	assert(ph.state == validKey, "unexpected handle state")
+
+	// Recompute the shared key whenever the handle was re-evaluated: a
+	// dependency's shared key can change without changing its package key.
+	ph.sharedKey = sharedPackageKey(ph.sharedLocalKey, n.succs)
 
 	// Validate ph.pkgData, upgrading state if the package or its imports are
 	// still valid.
@@ -1383,7 +1601,8 @@ func (b *packageHandleBuilder) evaluatePackageHandle(ctx context.Context, n *han
 
 // typerefs returns typerefs for the package described by m and cgfs, after
 // either computing it or loading it from the file cache.
-func (s *Snapshot) typerefs(ctx context.Context, mp *metadata.Package, cgfs []file.Handle) (map[string][]typerefs.Symbol, error) {
+func (b *packageHandleBuilder) typerefs(ctx context.Context, mp *metadata.Package, cgfs []file.Handle) (map[string][]typerefs.Symbol, error) {
+	s := b.s
 	imports := make(map[ImportPath]*metadata.Package)
 	for impPath, id := range mp.DepsByImpPath {
 		if id != "" {
@@ -1391,7 +1610,7 @@ func (s *Snapshot) typerefs(ctx context.Context, mp *metadata.Package, cgfs []fi
 		}
 	}
 
-	data, err := s.typerefData(ctx, mp.ID, imports, cgfs)
+	data, err := b.typerefData(ctx, mp.ID, imports, cgfs)
 	if err != nil {
 		return nil, err
 	}
@@ -1407,13 +1626,13 @@ func (s *Snapshot) typerefs(ctx context.Context, mp *metadata.Package, cgfs []fi
 
 // typerefData retrieves encoded typeref data from the filecache, or computes it on
 // a cache miss.
-func (s *Snapshot) typerefData(ctx context.Context, id PackageID, imports map[ImportPath]*metadata.Package, cgfs []file.Handle) ([]byte, error) {
+func (b *packageHandleBuilder) typerefData(ctx context.Context, id PackageID, imports map[ImportPath]*metadata.Package, cgfs []file.Handle) ([]byte, error) {
 	key := typerefsKey(id, imports, cgfs)
 	if data, ok := filecache.GetOrFatal(typerefsKind, key, filecache.Bytes); ok {
 		return data, nil
 	}
 
-	pgfs, err := s.view.parseCache.parseFiles(ctx, token.NewFileSet(), parsego.Full&^parser.ParseComments, true, cgfs...)
+	pgfs, err := b.typerefFiles(ctx, cgfs)
 	if err != nil {
 		return nil, err
 	}
@@ -1429,12 +1648,55 @@ func (s *Snapshot) typerefData(ctx context.Context, id PackageID, imports map[Im
 	return data, nil
 }
 
+// typerefFiles parses declarations with function bodies removed. The
+// truncated positions make these trees unsuitable for type checking,
+// symbol ranges, or editor requests.
+func (b *packageHandleBuilder) typerefFiles(ctx context.Context, files []file.Handle) ([]*parsego.File, error) {
+	const mode = parsego.Full &^ parser.ParseComments
+	if !sharing.enabled.Load() {
+		return b.s.view.parseCache.parseFiles(ctx, token.NewFileSet(), mode, true, files...)
+	}
+
+	// Package handles are already evaluated in parallel. Keep these trees
+	// local to a single indexing pass instead of the session's parse cache.
+	pgfs := make([]*parsego.File, len(files))
+	for i, fh := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		src, err := fh.Content()
+		if err != nil {
+			return nil, err
+		}
+		parse := func() *parsego.File {
+			// The index reads only declarations. No token positions escape.
+			pgf, _ := parsego.Parse(ctx, token.NewFileSet(), fh.URI(), src, mode, true)
+			sharing.parses.Add(1)
+			return pgf
+		}
+		if id := fh.Identity(); len(b.byFile[id.URI]) > 1 && id.Hash != (file.Hash{}) {
+			once, hit := b.variantSyntax.LoadOrStore(id, sync.OnceValue(parse))
+			if hit {
+				sharing.parseHits.Add(1)
+			}
+			pgfs[i] = once.(func() *parsego.File)()
+		} else {
+			pgfs[i] = parse()
+		}
+	}
+	return pgfs, ctx.Err()
+}
+
 // typerefsKey produces a key for the reference information produced by the
 // typerefs package.
 func typerefsKey(id PackageID, imports map[ImportPath]*metadata.Package, compiledGoFiles []file.Handle) file.Hash {
 	hasher := sha256.New()
 
 	fmt.Fprintf(hasher, "typerefs: %s\n", id)
+	share := sharing.enabled.Load()
+	if share {
+		fmt.Fprintln(hasher, "shared typerefs")
+	}
 
 	for importPath, imp := range moremaps.Sorted(imports) {
 		// TODO(rfindley): strength reduce the typerefs.Export API to guarantee
@@ -1444,7 +1706,16 @@ func typerefsKey(id PackageID, imports map[ImportPath]*metadata.Package, compile
 
 	fmt.Fprintf(hasher, "compiledGoFiles: %d\n", len(compiledGoFiles))
 	for _, fh := range compiledGoFiles {
-		fmt.Fprintln(hasher, fh.Identity())
+		identity := fh.Identity()
+		// The index records declaration names and imported symbols. Neither
+		// positions nor filenames enter the result, so identical source in a
+		// sibling checkout can use the same index with its own PackageIndex.
+		// Keep the URI when the handle has no content hash.
+		if share && identity.Hash != (file.Hash{}) {
+			fmt.Fprintln(hasher, identity.Hash)
+		} else {
+			fmt.Fprintln(hasher, identity)
+		}
 	}
 
 	var hash [sha256.Size]byte
@@ -1539,6 +1810,13 @@ func readFiles(ctx context.Context, fs file.Source, uris []protocol.DocumentURI)
 	return fhs, nil
 }
 
+// A compiler's layout rules matter as well as its word size. For example,
+// gc and gccgo on amd64 disagree on a trailing zero-size struct field.
+// An int64 distinguishes 32-bit targets whose pointer alignments coincide.
+func writeSizes(w io.Writer, sizes types.Sizes) {
+	fmt.Fprintf(w, "sizes: %T %d %d\n", sizes, sizes.Sizeof(types.Typ[types.Int]), sizes.Alignof(types.Typ[types.Int64]))
+}
+
 // localPackageKey returns a key for local inputs into type-checking, excluding
 // dependency information: files, metadata, and configuration.
 func localPackageKey(inputs *typeCheckInputs) file.Hash {
@@ -1574,9 +1852,7 @@ func localPackageKey(inputs *typeCheckInputs) file.Hash {
 	}
 
 	// types sizes
-	wordSize := inputs.sizes.Sizeof(types.Typ[types.Int])
-	maxAlign := inputs.sizes.Alignof(types.NewPointer(types.Typ[types.Int64]))
-	fmt.Fprintf(hasher, "sizes: %d %d\n", wordSize, maxAlign)
+	writeSizes(hasher, inputs.sizes)
 
 	fmt.Fprintf(hasher, "relatedInformation: %t\n", inputs.supportsRelatedInformation)
 	fmt.Fprintf(hasher, "linkTarget: %s\n", inputs.linkTarget)
@@ -1587,6 +1863,42 @@ func localPackageKey(inputs *typeCheckInputs) file.Hash {
 	return hash
 }
 
+// typeInfoHints estimates the two largest maps populated by go/types.
+// Generated code ranges from a single string to millions of expressions.
+// Use source length only to decide whether counting syntax is worthwhile.
+func typeInfoHints(files []*parsego.File) (typed, uses int) {
+	var size int
+	for _, f := range files {
+		if f.ParseErr != nil {
+			return 0, 0
+		}
+		size += len(f.Src)
+	}
+	if size < 64<<10 {
+		return 0, 0
+	}
+
+	var exprs, idents int
+	for _, f := range files {
+		ast.Inspect(f.File, func(n ast.Node) bool {
+			switch n.(type) {
+			case *ast.KeyValueExpr:
+				// The key and value have their own entries.
+			case *ast.Ident:
+				idents++
+			case ast.Expr:
+				exprs++
+			}
+			return true
+		})
+	}
+	// Most identifiers are uses. Fewer need a separate Types entry
+	// (for example, Sel in x.Sel does not). Leave room for roughly
+	// two thirds in Types and seven eighths in Uses. Both maps grow
+	// normally if the actual distribution differs.
+	return exprs + idents - idents/3, idents * 7 / 8
+}
+
 // checkPackage type checks the parsed source files in compiledGoFiles.
 // (The resulting pkg also holds the parsed but not type-checked goFiles.)
 // deps holds the future results of type-checking the direct dependencies.
@@ -1594,22 +1906,19 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 	inputs := ph.localInputs
 	ctx, done := event.Start(ctx, "cache.typeCheckBatch.checkPackage", label.Package.Of(string(inputs.id)))
 	defer done()
+	sharing.syntaxChecks.Add(1)
+	for _, fh := range inputs.compiledGoFiles {
+		if o, ok := fh.(*overlay); ok && !o.saved {
+			sharing.overlayChecks.Add(1)
+			break
+		}
+	}
 
 	pkg := &syntaxPackage{
 		id:         inputs.id,
 		fset:       fset, // must match parse call below
 		types:      types.NewPackage(string(inputs.pkgPath), string(inputs.name)),
 		typesSizes: inputs.sizes,
-		typesInfo: &types.Info{
-			Types:        make(map[ast.Expr]types.TypeAndValue),
-			Defs:         make(map[*ast.Ident]types.Object),
-			Uses:         make(map[*ast.Ident]types.Object),
-			Implicits:    make(map[ast.Node]types.Object),
-			Instances:    make(map[*ast.Ident]types.Instance),
-			Selections:   make(map[*ast.SelectorExpr]*types.Selection),
-			Scopes:       make(map[ast.Node]*types.Scope),
-			FileVersions: make(map[*ast.File]string),
-		},
 	}
 
 	// Collect parsed files from the type check pass, capturing parse errors from
@@ -1631,6 +1940,24 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 	pkg.asmFiles, err = parseAsmFiles(ctx, inputs.asmFiles...)
 	if err != nil {
 		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var typed, uses int
+	if sharing.enabled.Load() && inputs.pkgPath != "unsafe" {
+		typed, uses = typeInfoHints(pkg.compiledGoFiles)
+	}
+	pkg.typesInfo = &types.Info{
+		Types:        make(map[ast.Expr]types.TypeAndValue, typed),
+		Defs:         make(map[*ast.Ident]types.Object),
+		Uses:         make(map[*ast.Ident]types.Object, uses),
+		Implicits:    make(map[ast.Node]types.Object),
+		Instances:    make(map[*ast.Ident]types.Instance),
+		Selections:   make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:       make(map[ast.Node]*types.Scope),
+		FileVersions: make(map[*ast.File]string),
 	}
 
 	// Use the default type information for the unsafe package.
@@ -1666,8 +1993,14 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 			return nil, ctx.Err()
 		}
 
+		// With precomputed imports, Files neither observes cancellation
+		// nor does I/O. Recheck demand before using the completed result.
 		// Type checking errors are handled via the config, so ignore them here.
-		_ = check.Files(files) // 50us-15ms, depending on size of package
+		if imports != nil {
+			checkWhileNeeded(ctx, func() { _ = check.Files(files) })
+		} else {
+			_ = check.Files(files)
+		}
 
 		// If the context was cancelled, we may have returned a ton of transient
 		// errors to the type checker. Swallow them.
@@ -1699,6 +2032,14 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 		}
 	}
 
+	pkg.diagnostics = packageDiagnostics(ctx, pkg, inputs)
+	return &Package{ph.mp, ph.loadDiagnostics, pkg}, nil
+}
+
+// packageDiagnostics derives the diagnostics of a checked package from its
+// parse and type errors.
+func packageDiagnostics(ctx context.Context, pkg *syntaxPackage, inputs *typeCheckInputs) []*Diagnostic {
+	var diagnostics []*Diagnostic
 	// Our heuristic for whether to show type checking errors is:
 	//  + If there is a parse error _in the current file_, suppress type
 	//    errors in that file.
@@ -1718,7 +2059,7 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 		}
 		for _, diag := range diags {
 			unparsable.Insert(diag.URI)
-			pkg.diagnostics = append(pkg.diagnostics, diag)
+			diagnostics = append(diagnostics, diag)
 		}
 	}
 
@@ -1728,11 +2069,10 @@ func (b *typeCheckBatch) checkPackage(ctx context.Context, fset *token.FileSet, 
 		// checking errors will be confusing or redundant. But otherwise, type
 		// checking usually provides a good enough signal to include.
 		if !unparsable.Contains(diag.URI) {
-			pkg.diagnostics = append(pkg.diagnostics, diag)
+			diagnostics = append(diagnostics, diag)
 		}
 	}
-
-	return &Package{ph.mp, ph.loadDiagnostics, pkg}, nil
+	return diagnostics
 }
 
 // e.g. "go1" or "go1.2" or "go1.2.3"
@@ -1775,7 +2115,7 @@ func (b *typeCheckBatch) typesConfig(ctx context.Context, inputs *typeCheckInput
 				}
 				return imp, nil
 			}
-			return b.getImportPackage(ctx, id)
+			return b.importFor(ctx, inputs.id, id)
 		}),
 	}
 

@@ -84,6 +84,31 @@ func TestParseCache(t *testing.T) {
 	}
 }
 
+// Sharing carries a FileSet from another cache into a new type check.
+func TestParseCachePositionsAcrossSessions(t *testing.T) {
+	skipIfNoParseCache(t)
+
+	producer, consumer := newParseCache(0), newParseCache(0)
+	defer producer.stop()
+	defer consumer.stop()
+	fset := fileSetWithBase(reservedForParsing)
+	dependency := makeFakeFileHandle("file:///dependency.go", []byte("package dependency"))
+	local := makeFakeFileHandle("file:///local.go", []byte("package local"))
+	first, err := producer.parseFiles(t.Context(), fset, parsego.Full, false, dependency)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := consumer.parseFiles(t.Context(), fset, parsego.Full, false, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pgf := range []*parsego.File{first[0], second[0]} {
+		if got := fset.File(pgf.File.Package); got != pgf.Tok {
+			t.Errorf("FileSet has %v for package in %s, want %v", got, pgf.URI, pgf.Tok)
+		}
+	}
+}
+
 func TestParseCache_Reparsing(t *testing.T) {
 	skipIfNoParseCache(t)
 

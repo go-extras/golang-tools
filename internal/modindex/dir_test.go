@@ -290,6 +290,37 @@ func TestReadCache(t *testing.T) {
 	}
 }
 
+func TestReleaseMemory(t *testing.T) {
+	dir := testModCache(t)
+	if err := addPkg(dir, idtests[0].dirs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Create(dir); err != nil {
+		t.Fatal(err)
+	}
+	read := func() *Index {
+		t.Helper()
+		idx, err := Read(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx
+	}
+	live := read()
+	if len(live.Entries) == 0 || read() != live {
+		t.Fatal("missing initial index or cache hit")
+	}
+	before := ParseCount()
+	ReleaseMemory()
+	next := read()
+	if next == live || read() != next || ParseCount() != before+1 {
+		t.Fatal("expected one reload and a new memoized index")
+	}
+	if diff := cmp.Diff(live.Entries, next.Entries); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
 // BenchmarkRead measures repeated reads of an unchanged index, as done
 // by a client such as goimports that processes many files in turn.
 func BenchmarkRead(b *testing.B) {

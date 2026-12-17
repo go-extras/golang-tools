@@ -186,7 +186,7 @@ func Decode(fset *token.FileSet, path string, data []byte, getPackages func([]Pa
 	if data[0] != 'i' {
 		return nil, fmt.Errorf("decoding %q: not indexed export data", path)
 	}
-	return iimportCommon(fset, getPackages, data[1:], path)
+	return iimportCommon(fset, getPackages, data[1:], path, opts)
 }
 
 // A PackageRef identifies a package mentioned by export data.
@@ -196,7 +196,10 @@ type PackageRef struct {
 
 // DecodeOptions controls the decoding of export data by [Decode].
 type DecodeOptions struct {
-	// for future use
+	// RenameFile optionally maps physical source filenames when decoding
+	// an identical package in another checkout. Explicit line directives
+	// retain the filenames selected by the source.
+	RenameFile func(string) string
 }
 
 // PackagesFromMap is a convenience function that returns a getPackages

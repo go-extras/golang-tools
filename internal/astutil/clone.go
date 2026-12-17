@@ -10,7 +10,8 @@ import (
 )
 
 // CloneNode returns a deep copy of a Node.
-// It omits pointers to ast.{Scope,Object} variables.
+// It omits object resolution data (Ident.Obj, File.Scope, and File.Unresolved)
+// without reading it, so that gopls may resolve a file concurrently.
 func CloneNode[T ast.Node](n T) T {
 	return cloneNode(n).(T)
 }
@@ -26,13 +27,15 @@ func cloneNode(n ast.Node) ast.Node {
 	clone = func(x reflect.Value) reflect.Value {
 		switch x.Kind() {
 		case reflect.Pointer:
+			// Omit these potentially cyclic fields by type alone. Even
+			// checking for nil reads a pointer that gopls may be setting
+			// concurrently during lazy object resolution.
+			switch x.Type() {
+			case reflect.TypeFor[*ast.Object](), reflect.TypeFor[*ast.Scope]():
+				return reflect.Zero(x.Type())
+			}
 			if x.IsNil() {
 				return x
-			}
-			// Skip fields of types potentially involved in cycles.
-			switch x.Interface().(type) {
-			case *ast.Object, *ast.Scope:
-				return reflect.Zero(x.Type())
 			}
 			y := reflect.New(x.Type().Elem())
 			set(y.Elem(), x.Elem())
@@ -41,6 +44,9 @@ func cloneNode(n ast.Node) ast.Node {
 		case reflect.Struct:
 			y := reflect.New(x.Type()).Elem()
 			for i := 0; i < x.Type().NumField(); i++ {
+				if x.Type() == reflect.TypeFor[ast.File]() && x.Type().Field(i).Name == "Unresolved" {
+					continue
+				}
 				set(y.Field(i), x.Field(i))
 			}
 			return y

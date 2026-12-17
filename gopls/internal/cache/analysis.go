@@ -186,6 +186,7 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	// we can analyze each node with exactly one set of analyzers.
 	nodes := make(map[PackageID]*analysisNode)
 	var leaves []*analysisNode // nodes with no unfinished successors
+	var available int64
 	var makeNode func(from *analysisNode, id PackageID) (*analysisNode, error)
 	makeNode = func(from *analysisNode, id PackageID) (*analysisNode, error) {
 		an, ok := nodes[id]
@@ -198,36 +199,47 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 			// -- preorder --
 
 			an = &analysisNode{
-				parseCache:  s.view.parseCache,
 				fsource:     s, // expose only ReadFile
 				batch:       batch,
 				ph:          ph,
 				analyzers:   facty, // all nodes run at least the facty analyzers
 				stableNames: stableNames,
 			}
+			// A dependency outside the workspace supplies facts to this
+			// analysis. Once we have its summary, the typing cache needn't
+			// retain its full syntax for a minute. A root may also appear
+			// as a dependency, so check the complete set of requested IDs.
+			if _, root := pkgs[id]; !root && sharing.enabled.Load() && !ph.shareable && !s.IsWorkspacePackage(id) {
+				an.transientParses = s.view.parseCache
+			}
 			nodes[id] = an
 
 			// -- recursion --
 
-			// Build subgraphs for dependencies.
-			an.succs = make(map[PackageID]*analysisNode, len(ph.mp.DepsByPkgPath))
-			for _, depID := range ph.mp.DepsByPkgPath {
-				dep, err := makeNode(an, depID)
-				if err != nil {
-					return nil, err
+			// A resident result already includes all the facts a direct
+			// importer needs. Keep it alive for this batch so cache eviction
+			// cannot turn a pruned node into a miss during execution.
+			_, root := pkgs[id]
+			if summary := s.residentSummary(an, root); summary != nil {
+				an.compiles, an.actions = summary.Compiles, summary.Actions
+				sharing.analysisHits.Add(1)
+				available++
+			} else {
+				an.succs = make(map[PackageID]*analysisNode, len(ph.mp.DepsByPkgPath))
+				for _, depID := range ph.mp.DepsByPkgPath {
+					dep, err := makeNode(an, depID)
+					if err != nil {
+						return nil, err
+					}
+					an.succs[depID] = dep
 				}
-				an.succs[depID] = dep
-			}
-
-			// -- postorder --
-
-			// Add leaf nodes (no successors) directly to queue.
-			if len(an.succs) == 0 {
-				leaves = append(leaves, an)
+				if an.unfinishedSuccs.Load() == 0 {
+					leaves = append(leaves, an)
+				}
 			}
 		}
 		// Add edge from predecessor.
-		if from != nil {
+		if from != nil && an.actions == nil {
 			from.unfinishedSuccs.Add(+1) // incref
 			an.preds = append(an.preds, from)
 		}
@@ -308,6 +320,7 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	// group to make progress: deadlock.
 	limiter := make(chan unit, runtime.GOMAXPROCS(0))
 	var completed atomic.Int64
+	completed.Store(available)
 
 	var enqueue func(*analysisNode)
 	enqueue = func(an *analysisNode) {
@@ -373,6 +386,9 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	}
 	if err := g.Wait(); err != nil {
 		return nil, err // cancelled, or failed to produce a package
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Inv: all root nodes now have a summary.
@@ -440,17 +456,14 @@ func (an *analysisNode) decrefPreds() {
 // represents a batch of analysis work done at once using a single
 // realm of token.Pos or types.Object values.
 //
-// A complete DAG is created anew for each batch of analysis;
-// subgraphs are not reused over time.
-// TODO(rfindley): with cached keys we can typically avoid building the full
-// DAG, so as an optimization we should rewrite this using a top-down
-// traversal, rather than bottom-up.
+// Each batch builds a new DAG. A cached summary can terminate a branch
+// during the top-down traversal. Only unfinished nodes need scheduling.
 //
 // Each node's run method is called in parallel postorder. On success,
 // its summary field is populated, either from the cache (hit), or by
 // type-checking and analyzing syntax (miss).
 type analysisNode struct {
-	parseCache      *parseCache                 // shared parse cache
+	transientParses *parseCache                 // release full disk parses after dependency analysis, if non-nil
 	fsource         file.Source                 // Snapshot.ReadFile, for use by Pass.ReadFile
 	batch           *typeCheckBatch             // type checking batch, for shared type checking
 	ph              *packageHandle              // package handle, for key and reachability analysis
@@ -543,11 +556,16 @@ func (an *analysisNode) runCached(ctx context.Context, key file.Hash) (*analyzeS
 	// We now consult a global cache of promised results. If nothing material has
 	// changed, we'll make a hit in the shared cache.
 
+	if sharing.enabled.Load() {
+		return an.runShared(ctx, key)
+	}
+
 	// Access the cache. The returned summary is shared (via memCache or
 	// inFlightAnalyses) and must be treated as immutable; the caller
 	// copies its fields onto the analysisNode rather than retaining it.
 	const cacheKind = "analysis"
 	if summary, ok := filecache.GetOrFatal(cacheKind, key, analyzeSummaryCodec.Decode); ok {
+		sharing.analysisHits.Add(1)
 		return summary, nil // cache hit
 	}
 
@@ -592,7 +610,13 @@ func (an *analysisNode) cacheKey() file.Hash {
 	}
 
 	// type checked package
-	fmt.Fprintf(hasher, "package: %s\n", an.ph.key)
+	if root, ok := an.sharedAnalysisFolder(); ok {
+		an.writeSharedPackage(hasher, root)
+	} else if sharing.enabled.Load() {
+		an.writeClosure(hasher)
+	} else {
+		fmt.Fprintf(hasher, "package: %s\n", an.ph.key)
+	}
 
 	// metadata errors: used for 'compiles' field
 	fmt.Fprintf(hasher, "errors: %d", len(an.ph.mp.Errors))
@@ -614,6 +638,7 @@ func (an *analysisNode) cacheKey() file.Hash {
 // Postcondition: on success, the analyzeSummary.Actions
 // key set is {a.Name for a in analyzers}.
 func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
+	sharing.analysisRuns.Add(1)
 	// Type-check the package syntax.
 	pkg, err := an.typeCheck(ctx)
 	if err != nil {
@@ -630,6 +655,7 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 	// Build action graph for this package.
 	// Each graph node (action) is one unit of analysis.
 	actions := make(map[*analysis.Analyzer]*action)
+	var ready []*action
 	var mkAction func(a *analysis.Analyzer) *action
 	mkAction = func(a *analysis.Analyzer) *action {
 		act, ok := actions[a]
@@ -646,6 +672,14 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 				vdeps:      an.succs,
 				hdeps:      hdeps,
 			}
+			if len(hdeps) == 0 {
+				ready = append(ready, act)
+			} else {
+				act.pending.Store(int32(len(hdeps)))
+				for _, dep := range hdeps {
+					dep.users = append(dep.users, act)
+				}
+			}
 			actions[a] = act
 		}
 		return act
@@ -657,9 +691,18 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 		roots = append(roots, mkAction(a))
 	}
 
-	// Execute the graph in parallel.
-	execActions(ctx, roots)
-	// Inv: each root's summary is set (whether success or error).
+	// Analyzer.Run has no context. Once these calls start, the entire
+	// graph runs to completion. Keep the finished dependency summary even
+	// if the next edit reaches this node only after the last call returns.
+	// The first snapshot read restores cancellation for the entire graph.
+	// The canceled caller still gets its own error from getWithDemand.
+	if w, _ := ctx.Value(futureWorkKey{}).(*futureWork); w != nil {
+		w.beginComputation()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	execActions(ctx, ready)
 
 	// Don't return (or cache) the result in case of cancellation.
 	if err := ctx.Err(); err != nil {
@@ -674,6 +717,9 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 		}
 		summaries[root.stableName] = root.summary
 	}
+	if an.transientParses != nil {
+		an.transientParses.releaseDependencyFiles(pkg.pkg.CompiledGoFiles())
+	}
 
 	return &analyzeSummary{
 		Compiles: pkg.compiles,
@@ -685,6 +731,9 @@ func (an *analysisNode) typeCheck(ctx context.Context) (*analysisPackage, error)
 	ppkg, err := an.batch.getPackage(ctx, an.ph)
 	if err != nil {
 		return nil, err
+	}
+	if err := an.batch.importFailure(an.ph.mp.ID); err != nil {
+		return nil, err // do not cache analysis of a transiently incomplete graph
 	}
 
 	compiles := len(an.ph.mp.Errors) == 0 && len(ppkg.TypeErrors()) == 0
@@ -812,7 +861,8 @@ type analysisPackage struct {
 // package (as different analyzers are applied, either in sequence or
 // parallel), and across packages (as dependencies are analyzed).
 type action struct {
-	once       sync.Once
+	pending    atomic.Int32 // unfinished horizontal dependencies
+	users      []*action    // actions that require this result
 	a          *analysis.Analyzer
 	fsource    file.Source // Snapshot.ReadFile, for Pass.ReadFile
 	stableName string      // cross-process stable name of analyzer
@@ -830,29 +880,34 @@ func (act *action) String() string {
 	return fmt.Sprintf("%s@%s", act.a.Name, act.pkg.pkg.metadata.ID)
 }
 
-// execActions executes a set of action graph nodes in parallel.
+// execActions starts each action exactly once, when its last input is
+// available. Many analyzers require the same few results. Starting one
+// waiter per edge would leave most workers blocked on those results.
+//
 // Postcondition: each action.summary is set, even in case of error.
-func execActions(ctx context.Context, actions []*action) {
+func execActions(ctx context.Context, ready []*action) {
 	var wg sync.WaitGroup
-	for _, act := range actions {
+	var start func(*action)
+	start = func(act *action) {
 		wg.Go(func() {
-			act.once.Do(func() {
-				execActions(ctx, act.hdeps) // analyze "horizontal" dependencies
-				act.result, act.summary, act.err = act.exec(ctx)
-				if act.err != nil {
-					act.summary = &actionSummary{Err: act.err.Error()}
-					// TODO(adonovan): suppress logging. But
-					// shouldn't the root error's causal chain
-					// include this information?
-					if false { // debugging
-						log.Printf("act.exec(%v) failed: %v", act, act.err)
-					}
-				}
-			})
+			act.result, act.summary, act.err = act.exec(ctx)
+			if act.err != nil {
+				act.summary = &actionSummary{Err: act.err.Error()}
+			}
 			if act.summary == nil {
 				panic("nil action.summary (#60551)")
 			}
+			// Publish the result, including errors, before releasing users.
+			// The last decrement observes every dependency's writes.
+			for _, user := range act.users {
+				if user.pending.Add(-1) == 0 {
+					start(user)
+				}
+			}
 		})
+	}
+	for _, act := range ready {
+		start(act)
 	}
 	wg.Wait()
 }
@@ -1015,6 +1070,12 @@ func (act *action) exec(ctx context.Context) (any, *actionSummary, error) {
 		// system like used in Bazel for C++ headers. Neither entices.
 		if err := driverutil.CheckReadable(pass, filename); err != nil {
 			return nil, err
+		}
+		if w, _ := ctx.Value(futureWorkKey{}).(*futureWork); w != nil {
+			w.resumeCancellation()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		h, err := act.fsource.ReadFile(ctx, protocol.URIFromPath(filename))
 		if err != nil {

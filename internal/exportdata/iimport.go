@@ -115,7 +115,7 @@ const (
 
 // iimportCommon decodes export data (without the leading 'i' tag byte).
 // See [Decode] for the contract of getPackages.
-func iimportCommon(fset *token.FileSet, getPackages func([]PackageRef) ([]*types.Package, error), data []byte, path string) (_ *types.Package, err error) {
+func iimportCommon(fset *token.FileSet, getPackages func([]PackageRef) ([]*types.Package, error), data []byte, path string, opts DecodeOptions) (_ *types.Package, err error) {
 	const currentVersion = iexportVersionCurrent
 	version := int64(-1)
 	if !debug {
@@ -161,10 +161,11 @@ func iimportCommon(fset *token.FileSet, getPackages func([]PackageRef) ([]*types
 	r.Seek(sLen+fLen+dLen, io.SeekCurrent)
 
 	p := iimporter{
-		fset:    fset,
-		version: int(version),
-		ipath:   path,
-		shallow: shallow,
+		renameFile: opts.RenameFile,
+		fset:       fset,
+		version:    int(version),
+		ipath:      path,
+		shallow:    shallow,
 
 		stringData:  stringData,
 		stringCache: make(map[uint64]string),
@@ -312,9 +313,10 @@ type setConstraintArgs struct {
 }
 
 type iimporter struct {
-	fset    *token.FileSet
-	version int
-	ipath   string
+	renameFile func(string) string
+	fset       *token.FileSet
+	version    int
+	ipath      string
 
 	shallow bool
 
@@ -411,6 +413,9 @@ func (p *iimporter) fileAt(index int) *token.File {
 
 func (p *iimporter) decodeFile(rd intReader) *token.File {
 	filename := p.stringAt(rd.uint64())
+	if p.renameFile != nil {
+		filename = p.renameFile(filename)
+	}
 	size := int(rd.uint64())
 	nlines := int(rd.uint64()) // total line count (see TODO below)
 	file := p.fset.AddFile(filename, -1, size)
