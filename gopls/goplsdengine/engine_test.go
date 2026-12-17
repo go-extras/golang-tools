@@ -168,9 +168,10 @@ func TestReleaseIdleMemory(t *testing.T) {
 }
 
 // The embedded engine leaves the collection policy to its host. A host that
-// returns idle memory must not keep the 100 MB ballast as live heap. Measure
-// in a new process, because any earlier New has already released it.
-func TestNewReleasesBallast(t *testing.T) {
+// returns idle memory must not keep the 100 MB ballast as live heap, whether
+// a standalone cache allocated it first or not. Measure in a new process,
+// because the ballast is process-wide state.
+func TestNewHoldsNoBallast(t *testing.T) {
 	if os.Getenv("GOPLSDENGINE_BALLAST_CHILD") == "1" {
 		var before, after runtime.MemStats
 		runtime.GC()
@@ -178,12 +179,12 @@ func TestNewReleasesBallast(t *testing.T) {
 		goplsdengine.New()
 		runtime.GC()
 		runtime.ReadMemStats(&after)
-		if released := int64(before.HeapAlloc) - int64(after.HeapAlloc); released < 90e6 {
-			t.Fatalf("New released %d bytes of live heap, want at least the 100 MB ballast", released)
+		if grown := int64(after.HeapAlloc) - int64(before.HeapAlloc); grown >= 90e6 {
+			t.Fatalf("New added %d bytes of live heap, as much as the 100 MB ballast", grown)
 		}
 		return
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestNewReleasesBallast$", "-test.count=1")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNewHoldsNoBallast$", "-test.count=1")
 	cmd.Env = append(os.Environ(), "GOPLSDENGINE_BALLAST_CHILD=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("child test failed: %v\n%s", err, out)
