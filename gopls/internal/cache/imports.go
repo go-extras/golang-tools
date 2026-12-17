@@ -152,6 +152,7 @@ func newImportsState(backgroundCtx context.Context, modCache *sharedModCache, en
 type modcacheState struct {
 	gomodcache   string
 	refreshTimer *refreshTimer
+	refreshOnce  sync.Once
 
 	// (index, indexErr) is zero in the initial state.
 	// Thereafter they hold the memoized result pair for getIndex.
@@ -161,18 +162,23 @@ type modcacheState struct {
 }
 
 // newModcacheState constructs a new modcacheState for goimports.
-// The returned state is automatically updated until [modcacheState.stopTimer] is called.
+//
+// goplsd: the index is refreshed when a view first asks for it, not
+// when the view is created. A process that serves many views of one
+// module cache, most of which never complete an unimported package,
+// otherwise starts one full build of the cache per view.
 func newModcacheState(gomodcache string) *modcacheState {
 	s := &modcacheState{
 		gomodcache: gomodcache,
 	}
 	s.refreshTimer = newRefreshTimer(s.refreshIndex)
-	go s.refreshIndex()
 	return s
 }
 
 // getIndex reads the module cache index.
 func (s *modcacheState) getIndex() (*modindex.Index, error) {
+	s.refreshOnce.Do(func() { go s.refreshIndex() })
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -185,8 +191,16 @@ func (s *modcacheState) getIndex() (*modindex.Index, error) {
 	return s.index, s.indexErr
 }
 
+// modcacheUpdates serializes index updates of each module cache
+// directory within the process, so that views of the same cache
+// share one full build and then update it incrementally.
+var modcacheUpdates sync.Map // GOMODCACHE (string) -> *sync.Mutex
+
 func (s *modcacheState) refreshIndex() {
+	lock, _ := modcacheUpdates.LoadOrStore(s.gomodcache, new(sync.Mutex))
+	lock.(*sync.Mutex).Lock()
 	index, err := modindex.Update(s.gomodcache)
+	lock.(*sync.Mutex).Unlock()
 	s.mu.Lock()
 	if err != nil {
 		if s.indexErr != nil {
