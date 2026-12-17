@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -161,5 +163,28 @@ func TestReleaseIdleMemory(t *testing.T) {
 	goplsdengine.ReleaseIdleMemory()
 	if _, ok := filecache.GetMemory(kind, key, filecache.Bytes); ok || string(live) != "live" {
 		t.Fatal("wrong file cache lifetime")
+	}
+}
+
+// The embedded engine leaves the collection policy to its host. A host that
+// returns idle memory must not keep the 100 MB ballast as live heap. Measure
+// in a new process, because any earlier New has already released it.
+func TestNewReleasesBallast(t *testing.T) {
+	if os.Getenv("GOPLSDENGINE_BALLAST_CHILD") == "1" {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		goplsdengine.New()
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		if released := int64(before.HeapAlloc) - int64(after.HeapAlloc); released < 90e6 {
+			t.Fatalf("New released %d bytes of live heap, want at least the 100 MB ballast", released)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNewReleasesBallast$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "GOPLSDENGINE_BALLAST_CHILD=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child test failed: %v\n%s", err, out)
 	}
 }

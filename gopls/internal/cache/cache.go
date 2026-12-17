@@ -60,6 +60,13 @@ import (
 // https://blog.twitch.tv/en/2019/04/10/go-memory-ballast-how-i-learnt-to-stop-worrying-and-love-the-heap/
 var ballast = make([]byte, 100*1e6)
 
+// ReleaseBallast drops the ballast for a host that sets its own collection
+// policy. The ballast counts as live heap, so the runtime may keep that many
+// more freed pages resident after the host has asked it to return idle memory.
+func ReleaseBallast() {
+	ballast = nil
+}
+
 // New Creates a new cache for gopls operation results, using the given file
 // set, shared store, and session options.
 //

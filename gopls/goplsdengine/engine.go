@@ -83,8 +83,10 @@ type Engine struct {
 	cache  *cache.Cache
 }
 
-// New returns an engine with a new cache.
+// New returns an engine with a new cache. The host sets the collection
+// policy, so New releases the heap ballast that standalone gopls keeps.
 func New() *Engine {
+	cache.ReleaseBallast()
 	c := cache.New(nil)
 	return &Engine{cache: c, server: lsprpc.NewStreamServer(c, false, func(o *settings.Options) {
 		o.SynchronousWatchedFiles = true
