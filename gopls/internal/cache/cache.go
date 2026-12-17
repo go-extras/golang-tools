@@ -74,9 +74,11 @@ func New(store *memoize.Store) *Cache {
 	}
 
 	c := &Cache{
-		id:         strconv.FormatInt(index, 10),
-		store:      store,
-		memoizedFS: newMemoizedFS(),
+		id:            strconv.FormatInt(index, 10),
+		store:         store,
+		memoizedFS:    newMemoizedFS(),
+		symbols:       newFileSymbols(),
+		analysisSlots: make(analysisSlots, 3),
 		modCache: &sharedModCache{
 			caches: make(map[string]*imports.DirInfoCache),
 			timers: make(map[string]*refreshTimer),
@@ -88,6 +90,20 @@ func New(store *memoize.Store) *Cache {
 // A Cache holds content that is shared across multiple gopls sessions.
 type Cache struct {
 	id string
+
+	initialLists initialLists
+
+	// diskParses shares work only while a session holds a matching entry
+	// in its parse cache. Always evict the last reference, even if the
+	// caller supplied a store with a different retention policy.
+	diskParses memoize.Store
+
+	// Only shared sessions use this cache of immutable, file-relative symbols.
+	symbols *fileSymbols
+
+	// Shared sessions compete for CPU with editor requests. Limit actual
+	// package analyses across these sessions, independent of cache lookups.
+	analysisSlots analysisSlots
 
 	// store holds cached calculations.
 	//

@@ -770,6 +770,10 @@ const WorkDoneProgressStyleLog WorkDoneProgressStyle = "log"
 // TODO(rfindley): even though these settings are not intended for
 // modification, some of them should be surfaced in our documentation.
 type InternalOptions struct {
+	// SynchronousWatchedFiles applies disk changes before processing the
+	// next LSP request on a broker-managed connection.
+	SynchronousWatchedFiles bool
+
 	// MCPTools configures enabled tools (by tool name), overriding the defaults.
 	MCPTools map[string]bool
 

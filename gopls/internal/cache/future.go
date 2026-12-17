@@ -58,6 +58,10 @@ type future[V any] struct {
 	// Guarded by futureCache.mu.
 	refs int
 
+	// work is present only during a demand-driven computation.
+	// Guarded by futureCache.mu.
+	work *futureWork
+
 	// done is closed when the future has been fully computed.
 	done chan unit
 
@@ -92,6 +96,17 @@ type cacheFunc[V any] func(context.Context) (V, error)
 // It is therefore the responsibility of the caller to ensure that the given
 // compute function is safely retryable, and always returns the same value.
 func (c *futureCache[K, V]) get(ctx context.Context, k K, compute cacheFunc[V]) (V, error) {
+	return c.getWithDemand(ctx, k, false, compute)
+}
+
+// getWithDemand optionally lets a computation serve waiters even if its
+// original caller is canceled. The caller still owns the computation and
+// waits for it to finish before releasing any of its inputs.
+func (c *futureCache[K, V]) getWithDemand(ctx context.Context, k K, track bool, compute cacheFunc[V]) (V, error) {
+	if track && ctx.Err() != nil {
+		var zero V
+		return zero, ctx.Err()
+	}
 	c.mu.Lock()
 	f, ok := c.cache[k]
 	if !ok {
@@ -109,6 +124,9 @@ func (c *futureCache[K, V]) get(ctx context.Context, k K, compute cacheFunc[V]) 
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		f.refs--
+		if f.work != nil {
+			f.work.cancelIfIdle()
+		}
 		if f.refs == 0 && !c.persistent {
 			delete(c.cache, k)
 		}
@@ -119,18 +137,98 @@ func (c *futureCache[K, V]) get(ctx context.Context, k K, compute cacheFunc[V]) 
 	case <-ctx.Done():
 		return zero, ctx.Err()
 	case <-f.done:
+		if track && ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
 		return f.v, f.err
 	case <-f.acquire:
 	}
 
-	v, err := compute(ctx)
-	if err := ctx.Err(); err != nil {
-		f.acquire <- unit{} // hand off work to the next requester
-		return zero, err
+	workCtx := ctx
+	if track && ctx.Done() != nil {
+		var cancel context.CancelFunc
+		workCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		work := &futureWork{mu: &c.mu, owner: ctx, refs: &f.refs, cancel: cancel}
+		c.mu.Lock()
+		f.work = work
+		work.cancelIfIdle()
+		c.mu.Unlock()
+		stop := context.AfterFunc(ctx, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			work.cancelIfIdle()
+		})
+		defer stop()
+		defer cancel()
+		workCtx = context.WithValue(workCtx, futureWorkKey{}, work)
+	}
+	v, err := compute(workCtx)
+	if track {
+		c.mu.Lock()
+		f.work = nil
+		c.mu.Unlock()
+	}
+	if workCtx.Err() != nil {
+		f.acquire <- unit{}    // hand off work to the next requester
+		return zero, ctx.Err() // preserve the caller's deadline error
 	}
 
 	f.v = v
 	f.err = err
 	close(f.done)
+	if track && ctx.Err() != nil {
+		return zero, ctx.Err()
+	}
 	return v, err
+}
+
+type futureWorkKey struct{}
+
+// A futureWork delays cancellation during synchronous CPU work that
+// cannot observe it. A matching request may join before that work returns.
+type futureWork struct {
+	mu        *sync.Mutex
+	owner     context.Context
+	refs      *int // includes the owner
+	cancel    context.CancelFunc
+	computing bool // guarded by mu
+}
+
+// Caller holds w.mu.
+func (w *futureWork) cancelIfIdle() {
+	if !w.computing && *w.refs == 1 && w.owner.Err() != nil {
+		w.cancel()
+	}
+}
+
+// checkWhileNeeded brackets only the noninterruptible part of a check.
+// The caller must test ctx.Err() again before using the result.
+func checkWhileNeeded(ctx context.Context, check func()) {
+	w, _ := ctx.Value(futureWorkKey{}).(*futureWork)
+	if w == nil {
+		check()
+		return
+	}
+	w.beginComputation()
+	if ctx.Err() == nil {
+		check()
+	}
+	w.resumeCancellation()
+}
+
+// beginComputation defers cancellation until resumeCancellation or the
+// future returns. Callers must check ctx.Err before starting the work
+// and resume normal cancellation before any blocking I/O.
+func (w *futureWork) beginComputation() {
+	w.mu.Lock()
+	w.cancelIfIdle()
+	w.computing = true
+	w.mu.Unlock()
+}
+
+func (w *futureWork) resumeCancellation() {
+	w.mu.Lock()
+	w.computing = false
+	w.cancelIfIdle()
+	w.mu.Unlock()
 }

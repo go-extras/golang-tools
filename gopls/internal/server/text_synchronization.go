@@ -175,6 +175,11 @@ func (s *server) DidChangeWatchedFiles(ctx context.Context, params *protocol.Did
 	defer done()
 
 	mods := file.EventsToModifications(params.Changes)
+	// Managed sessions rely on the following request seeing all disk
+	// notifications already delivered on this connection.
+	if s.diskProgressCtx != nil {
+		return s.didModifyFiles(ctx, FromDidChangeWatchedFiles, mods...)
+	}
 	delay := s.Options().WatchedFileDelay
 
 	// Start work-done progress immediately so that clients and tests awaiting
@@ -333,7 +338,21 @@ func (s *server) didModifyFiles(ctx context.Context, cause ModificationSource, m
 	if cause == FromDidChangeWatchedFiles && len(modifications) == 0 && len(works) == 0 {
 		return nil
 	}
-	if s.Options().VerboseWorkDoneProgress && (cause != FromDidChangeWatchedFiles || len(works) == 0) {
+	if cause == FromDidChangeWatchedFiles && s.diskProgressCtx != nil {
+		// The broker must finish applying the change before the next request.
+		// Never block this ordering on an editor acknowledging progress. Start
+		// the waiter only after the diagnostic goroutine has joined wg.
+		if s.Options().VerboseWorkDoneProgress && s.diskProgressPending.CompareAndSwap(false, true) {
+			defer func() {
+				go func() {
+					defer s.diskProgressPending.Store(false)
+					work := s.progress.StartWithContext(s.diskProgressCtx, DiagnosticWorkTitle(cause), "Calculating file diagnostics...", nil, nil)
+					wg.Wait()
+					work.EndWithContext(s.diskProgressCtx, "Done.")
+				}()
+			}()
+		}
+	} else if s.Options().VerboseWorkDoneProgress && (cause != FromDidChangeWatchedFiles || len(works) == 0) {
 		// For FromDidChangeWatchedFiles via the debounce queue, ProgressTokens were
 		// already started upon receipt in DidChangeWatchedFiles. For other causes,
 		// or when called directly without prior debouncing (e.g. from the server's

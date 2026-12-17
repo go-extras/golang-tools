@@ -106,7 +106,7 @@ func findExternalDriver(cfg *Config) driver {
 	}
 	return func(cfg *Config, patterns []string) (*DriverResponse, error) {
 		req, err := json.Marshal(DriverRequest{
-			Mode:       cfg.Mode,
+			Mode:       cfg.Mode &^ trySourceFiles,
 			Env:        cfg.Env,
 			BuildFlags: cfg.BuildFlags,
 			Tests:      cfg.Tests,

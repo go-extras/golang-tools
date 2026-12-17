@@ -80,6 +80,13 @@ func WorkspaceSymbols(ctx context.Context, snapshots []*cache.Snapshot, query st
 		return nil, nil
 	}
 
+	// A caller-supplied predicate may depend on mutable state. Searches
+	// across views also depend on the ordering of overlapping packages.
+	if len(snapshots) == 1 && opts.Filter == nil && cache.SharingEnabled() {
+		return snapshots[0].SearchSymbols(ctx, query, opts.Matcher, opts.Style, func() ([]protocol.SymbolInformation, error) {
+			return collectSymbols(ctx, snapshots, query, opts)
+		})
+	}
 	return collectSymbols(ctx, snapshots, query, opts)
 }
 
@@ -545,36 +552,46 @@ type symbolStore struct {
 	res [maxSymbols]*scoredSymbol
 }
 
-// store inserts si into the sorted results, if si has a high enough score.
+// store keeps the best maxSymbols matches in the same order within each
+// worker and across workers, regardless of which worker finishes first.
 func (sc *symbolStore) store(ss *scoredSymbol) {
 	if sc.tooLow(ss.score) {
 		return
 	}
 	insertAt := sort.Search(len(sc.res), func(i int) bool {
-		if sc.res[i] == nil {
+		other := sc.res[i]
+		if other == nil {
 			return true
 		}
-		// Sort by score, then symbol length, and finally lexically.
-		if ss.score != sc.res[i].score {
-			return ss.score > sc.res[i].score
+		if ss.score != other.score {
+			return ss.score > other.score
 		}
-		if cmp := cmp.Compare(len(ss.info.Name), len(sc.res[i].info.Name)); cmp != 0 {
-			return cmp < 0 // shortest first
+		a, b := &ss.info, &other.info
+		if len(a.Name) != len(b.Name) {
+			return len(a.Name) < len(b.Name)
 		}
-		return ss.info.Name < sc.res[i].info.Name
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		if c := protocol.CompareLocation(a.Location, b.Location); c != 0 {
+			return c < 0
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		return a.ContainerName < b.ContainerName
 	})
-	if insertAt < len(sc.res)-1 {
-		copy(sc.res[insertAt+1:], sc.res[insertAt:len(sc.res)-1])
+	if insertAt == len(sc.res) {
+		return // tied on score but ranked below the cutoff
 	}
+	copy(sc.res[insertAt+1:], sc.res[insertAt:])
 	sc.res[insertAt] = ss
 }
 
 func (sc *symbolStore) tooLow(score float64) bool {
+	// A tie on score may still displace the last match by name or location.
 	last := sc.res[len(sc.res)-1]
-	if last == nil {
-		return false
-	}
-	return score <= last.score
+	return score <= 0 || last != nil && score < last.score
 }
 
 func (sc *symbolStore) results() []protocol.SymbolInformation {

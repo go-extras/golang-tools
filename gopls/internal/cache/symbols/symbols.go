@@ -51,19 +51,17 @@ func (pkg *Package) Encode() []byte {
 
 // New returns a new [Package] summarizing symbols in the given files.
 func New(files []*parsego.File) *Package {
-	var (
-		uris    []protocol.DocumentURI
-		symbols [][]Symbol
-	)
+	pkg := new(Package)
 	for _, pgf := range files {
-		uris = append(uris, pgf.URI)
-		syms := symbolizeFile(pgf)
-		symbols = append(symbols, syms)
+		pkg.AddFile(pgf)
 	}
-	return &Package{
-		Files:   uris,
-		Symbols: symbols,
-	}
+	return pkg
+}
+
+// AddFile appends one file's declarations without retaining its syntax.
+func (pkg *Package) AddFile(pgf *parsego.File) {
+	pkg.Files = append(pkg.Files, pgf.URI)
+	pkg.Symbols = append(pkg.Symbols, symbolizeFile(pgf))
 }
 
 // symbolizeFile reads and parses a file and extracts symbols from it.

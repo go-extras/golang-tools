@@ -102,6 +102,9 @@ type View struct {
 
 	gocmdRunner *gocommand.Runner // limits go command concurrency
 
+	initialLists *initialLists
+	listClosed   bool // guarded by initialLists.mu
+
 	// baseCtx is the context handed to NewView. This is the parent of all
 	// background contexts created for this view.
 	baseCtx context.Context
@@ -504,6 +507,9 @@ func (v *View) filterFunc() func(protocol.DocumentURI) bool {
 
 // shutdown releases resources associated with the view.
 func (v *View) shutdown() {
+	if v.initialLists != nil {
+		v.initialLists.forget(v)
+	}
 	// Cancel the initial workspace load if it is still running.
 	v.cancelInitialWorkspaceLoad()
 	v.importsState.stopTimer()

@@ -246,7 +246,7 @@ func (i *Invocation) run(ctx context.Context, stdout, stderr io.Writer) error {
 		appendOverlayFlag()
 		goArgs = append(goArgs, i.Args...)
 	}
-	cmd := exec.Command("go", goArgs...)
+	cmd := exec.Command(goBinary(i.Env), goArgs...)
 	setProcessGroup(cmd)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -364,7 +364,7 @@ func runCmdContext(ctx context.Context, cmd *exec.Cmd) (err error) {
 	}
 
 	startTime := time.Now()
-	err = cmd.Start()
+	wait, err := startCommand(cmd)
 	if stdoutW != nil {
 		// The child process has inherited the pipe file,
 		// so close the copy held in this process.
@@ -377,7 +377,7 @@ func runCmdContext(ctx context.Context, cmd *exec.Cmd) (err error) {
 
 	resChan := make(chan error, 1)
 	go func() {
-		resChan <- cmd.Wait()
+		resChan <- wait()
 	}()
 
 	// If we're interested in debugging hanging Go commands, stop waiting after a

@@ -6,7 +6,6 @@
 package lru
 
 import (
-	"container/heap"
 	"fmt"
 	"sync"
 )
@@ -46,6 +45,17 @@ func (c *Cache[K, V]) Set(key K, value V, size int) {
 	c.impl.set(key, value, size)
 }
 
+// Clear drops the cached values without changing the capacity or
+// invalidating values already returned by Get.
+func (c *Cache[K, V]) Clear() {
+	impl := c.impl
+	impl.mu.Lock()
+	defer impl.mu.Unlock()
+	impl.m = make(map[any]*entry)
+	impl.oldest, impl.newest = nil, nil
+	impl.used = 0
+}
+
 // New creates a new Cache with the given capacity, which must be positive.
 //
 // The cache capacity uses arbitrary units, which are specified during the Set
@@ -68,30 +78,31 @@ func New[K comparable, V any](capacity int) *Cache[K, V] {
 type cache struct {
 	capacity int
 
-	mu    sync.Mutex
-	used  int            // used capacity, in user-specified units
-	m     map[any]*entry // k/v lookup
-	lru   queue          // min-atime priority queue of *entry
-	clock int64          // clock time, incremented whenever the cache is updated
+	mu   sync.Mutex
+	used int            // used capacity, in user-specified units
+	m    map[any]*entry // k/v lookup
+	// A hit or insertion moves one entry to the end. Keep entries in
+	// recency order so even a hit on the oldest entry takes constant
+	// time under the lock, independent of the number of cached keys.
+	oldest, newest *entry
 }
 
 type entry struct {
-	key   any
-	value any
-	size  int   // caller-specified size
-	atime int64 // last access / set time
-	index int   // index of entry in the heap slice
+	key          any
+	value        any
+	size         int // caller-specified size
+	older, newer *entry
 }
 
 func (c *cache) get(key any) (any, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.clock++ // every access updates the clock
-
 	if e, ok := c.m[key]; ok { // cache hit
-		e.atime = c.clock
-		heap.Fix(&c.lru, e.index)
+		if e != c.newest {
+			c.unlink(e)
+			c.appendRecent(e)
+		}
 		return e.value, true
 	}
 
@@ -109,13 +120,11 @@ func (c *cache) set(key, value any, size int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.clock++
-
 	// Remove the existing cache entry for key, if it exists.
 	e, ok := c.m[key]
 	if ok {
 		c.used -= e.size
-		heap.Remove(&c.lru, e.index)
+		c.unlink(e)
 		delete(c.m, key)
 	}
 
@@ -127,7 +136,8 @@ func (c *cache) set(key, value any, size int) {
 	c.used = newUsed
 	for c.used > c.capacity {
 		// evict oldest entry
-		e = heap.Pop(&c.lru).(*entry)
+		e = c.oldest
+		c.unlink(e)
 		c.used -= e.size
 		delete(c.m, e.key)
 	}
@@ -140,40 +150,31 @@ func (c *cache) set(key, value any, size int) {
 	e.key = key
 	e.value = value
 	e.size = size
-	e.atime = c.clock
 	c.m[e.key] = e
-	heap.Push(&c.lru, e)
+	c.appendRecent(e)
+}
 
-	if len(c.m) != len(c.lru) {
-		panic("map and LRU are inconsistent")
+func (c *cache) unlink(e *entry) {
+	if e.older != nil {
+		e.older.newer = e.newer
+	} else {
+		c.oldest = e.newer
 	}
+	if e.newer != nil {
+		e.newer.older = e.older
+	} else {
+		c.newest = e.older
+	}
+	e.newer = nil
+	e.older = nil
 }
 
-// -- priority queue boilerplate --
-
-// queue is a min-atime priority queue of cache entries.
-type queue []*entry
-
-func (q queue) Len() int { return len(q) }
-
-func (q queue) Less(i, j int) bool { return q[i].atime < q[j].atime }
-
-func (q queue) Swap(i, j int) {
-	q[i], q[j] = q[j], q[i]
-	q[i].index = i
-	q[j].index = j
-}
-
-func (q *queue) Push(x any) {
-	e := x.(*entry)
-	e.index = len(*q)
-	*q = append(*q, e)
-}
-
-func (q *queue) Pop() any {
-	last := len(*q) - 1
-	e := (*q)[last]
-	(*q)[last] = nil // aid GC
-	*q = (*q)[:last]
-	return e
+func (c *cache) appendRecent(e *entry) {
+	e.older = c.newest
+	if c.newest != nil {
+		c.newest.newer = e
+	} else {
+		c.oldest = e
+	}
+	c.newest = e
 }

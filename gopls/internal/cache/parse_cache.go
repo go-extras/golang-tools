@@ -13,7 +13,9 @@ import (
 	"go/token"
 	"math/bits"
 	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -27,8 +29,9 @@ import (
 // base token.Pos value of each cached file so that they may be later described
 // by a single dedicated FileSet.
 //
-// This is achieved by tracking a monotonic offset in the token.Pos space, that
-// is incremented before parsing allow room for the resulting parsed file.
+// This is achieved by tracking a process-wide monotonic offset in token.Pos
+// space. Shared package data can carry parsed files across sessions, so spaces
+// reserved by different parse caches must also be disjoint.
 
 // reservedForParsing defines the room in the token.Pos space reserved for
 // cached parsed files.
@@ -98,11 +101,13 @@ type parseCache struct {
 	expireAfter time.Duration // interval at which to collect expired cache entries
 	done        chan struct{} // closed when GC is stopped
 
-	mu       sync.Mutex
-	m        map[parseKey]*parseCacheEntry
-	lru      queue  // min-atime priority queue of *parseCacheEntry
-	clock    uint64 // clock time, incremented when the cache is updated
-	nextBase int    // base offset for the next parsed file
+	mu            sync.Mutex
+	disk          *memoize.Store // optional, owned by the parent Cache
+	symbols       *fileSymbols   // owned by the parent Cache, fixed at session creation
+	analysisSlots analysisSlots  // shared by sessions of the same embedded engine
+	m             map[parseKey]*parseCacheEntry
+	lru           queue  // min-atime priority queue of *parseCacheEntry
+	clock         uint64 // clock time, incremented when the cache is updated
 }
 
 // newParseCache creates a new parse cache and starts a goroutine to garbage
@@ -119,9 +124,18 @@ func newParseCache(expireAfter time.Duration) *parseCache {
 	return c
 }
 
-// stop causes the GC goroutine to exit.
+// stop ends retention by this session. A snapshot can outlive shutdown,
+// so later parses must still work without acquiring new references.
 func (c *parseCache) stop() {
 	close(c.done)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.disk != nil {
+		c.disk = nil
+		for _, e := range c.m {
+			e.releaseDisk()
+		}
+	}
 }
 
 // parseKey uniquely identifies a parsed Go file.
@@ -131,13 +145,28 @@ type parseKey struct {
 	purgeFuncBodies bool
 }
 
+// Unlike the session-local slot, an entry shared between sessions may
+// coexist with an older snapshot of the same URI.
+type diskParseKey struct {
+	parseKey
+	hash file.Hash
+}
+
 type parseCacheEntry struct {
 	key      parseKey
 	hash     file.Hash
 	promise  *memoize.Promise // memoize.Promise[*parsego.File]
+	release  func()           // drops this session's reference to a disk parse
 	atime    uint64           // clock time of last access, for use in LRU sorting
 	walltime time.Time        // actual time of last access, for use in time-based eviction; too coarse for LRU on some systems
 	lruIndex int              // owned by the queue implementation
+}
+
+func (e *parseCacheEntry) releaseDisk() {
+	if e.release != nil {
+		e.release()
+		e.release = nil
+	}
 }
 
 // startParse prepares a parsing pass, creating new promises in the cache for
@@ -181,6 +210,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 
 		if e, ok := c.m[key]; ok {
 			if e.hash == fh.Identity().Hash { // cache hit
+				sharing.parseHits.Add(1)
 				e.atime = c.clock
 				e.walltime = walltime
 				heap.Fix(&c.lru, e.lruIndex)
@@ -190,14 +220,16 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 				// A cache hit, for a different version. Delete it.
 				delete(c.m, e.key)
 				heap.Remove(&c.lru, e.lruIndex)
+				e.releaseDisk()
 			}
 		}
 
 		uri := fh.URI()
-		promise := memoize.NewPromise("parseCache.parse", func(ctx context.Context, _ any) any {
+		parse := func(ctx context.Context, _ any) any {
 			// Allocate 2*len(content)+parsePadding to allow for re-parsing once
 			// inside of parseGoSrc without exceeding the allocated space.
-			base, nextBase := c.allocateSpace(2*len(content) + parsePadding)
+			base, nextBase := allocateParseSpace(2*len(content) + parsePadding)
+			sharing.parses.Add(1)
 
 			pgf, fixes1 := parsego.Parse(ctx, fileSetWithBase(base), uri, content, mode, purgeFuncBodies)
 			file := pgf.Tok
@@ -210,7 +242,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 				// bytes of Pos space, we need to accommodate all the missteps to get
 				// there, as parseGoSrc will repeat them.
 				actual := file.Base() + file.Size() - base // actual size consumed, after re-parsing
-				base2, nextBase2 := c.allocateSpace(actual)
+				base2, nextBase2 := allocateParseSpace(actual)
 				pgf2, fixes2 := parsego.Parse(ctx, fileSetWithBase(base2), uri, content, mode, purgeFuncBodies)
 
 				// In golang/go#59097 we observed that this panic condition was hit.
@@ -230,7 +262,20 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 				pgf = pgf2
 			}
 			return pgf
-		})
+		}
+		// Only immutable disk handles participate. An editor overlay never
+		// supplies bytes for another session, even while saving a document.
+		var promise *memoize.Promise
+		var release func()
+		if disk, ok := fh.(*diskFile); ok && c.disk != nil {
+			var hit bool
+			promise, release, hit = c.disk.PromiseWithHit(diskParseKey{key, disk.hash}, parse)
+			if hit {
+				sharing.parseHits.Add(1)
+			}
+		} else {
+			promise = memoize.NewPromise("parseCache.parse", parse)
+		}
 		promises[i] = promise
 
 		// add new entry; entries are gc'ed asynchronously
@@ -238,6 +283,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 			key:      key,
 			hash:     fh.Identity().Hash,
 			promise:  promise,
+			release:  release,
 			atime:    c.clock,
 			walltime: walltime,
 		}
@@ -250,6 +296,24 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 	}
 
 	return promises, firstReadError
+}
+
+// releaseDependencyFiles evicts only this session's full disk parses of
+// the analyzed files. Other sessions keep their own references. A newer
+// parse of the same URI, an overlay or a parse in another mode must survive.
+func (c *parseCache) releaseDependencyFiles(files []*parsego.File) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, f := range files {
+		key := parseKey{uri: f.URI, mode: parsego.Full}
+		e := c.m[key]
+		if e == nil || e.release == nil || e.promise.Cached() != f {
+			continue
+		}
+		delete(c.m, key)
+		heap.Remove(&c.lru, e.lruIndex)
+		e.releaseDisk()
+	}
 }
 
 func (c *parseCache) gc() {
@@ -277,6 +341,7 @@ func (c *parseCache) gcOnce() {
 		e := heap.Pop(&c.lru).(*parseCacheEntry)
 		if now.Sub(e.walltime) >= c.expireAfter {
 			delete(c.m, e.key)
+			e.releaseDisk()
 		} else {
 			heap.Push(&c.lru, e)
 			break
@@ -284,22 +349,15 @@ func (c *parseCache) gcOnce() {
 	}
 }
 
-// allocateSpace reserves the next n bytes of token.Pos space in the
-// cache.
-//
-// It returns the resulting file base, next base, and an offset FileSet to use
-// for parsing.
-func (c *parseCache) allocateSpace(size int) (int, int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// parsePositionBytes counts the token.Pos space reserved by all parse caches.
+var parsePositionBytes atomic.Int64
 
-	if c.nextBase == 0 {
-		// FileSet base values must be at least 1.
-		c.nextBase = 1
-	}
-	base := c.nextBase
-	c.nextBase += size + 1
-	return base, c.nextBase
+// allocateParseSpace reserves a range for one parse. A file set can carry
+// positions from another session through a shared import graph, so allocating
+// independently in each parse cache would allow those files to overlap.
+func allocateParseSpace(size int) (base, nextBase int) {
+	nextBase = 1 + int(parsePositionBytes.Add(int64(size)+1))
+	return nextBase - size - 1, nextBase
 }
 
 // parseFiles returns a parsego.File for each file handle in fhs, in the
@@ -364,6 +422,15 @@ func (c *parseCache) parseFiles(ctx context.Context, fset *token.FileSet, mode p
 	for _, pgf := range pgfs {
 		if pgf == nil {
 			continue
+		}
+		// A type check reusing imports can clone a FileSet containing a
+		// relocated copy of this parse. Restore the original token.File
+		// when its positions have come back to this checkout. The global
+		// allocator never assigns this range to another parse.
+		if existing := fset.File(token.Pos(pgf.Tok.Base())); existing != nil && existing != pgf.Tok &&
+			existing.Base() == pgf.Tok.Base() && existing.Size() == pgf.Tok.Size() &&
+			existing.Name() == pgf.Tok.Name() && slices.Equal(existing.Lines(), pgf.Tok.Lines()) {
+			fset.RemoveFile(existing)
 		}
 		tokenFiles = append(tokenFiles, pgf.Tok)
 	}

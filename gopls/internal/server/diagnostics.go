@@ -253,7 +253,7 @@ func (s *server) diagnoseSnapshot(ctx context.Context, snapshot *cache.Snapshot,
 		}
 	}
 
-	diagnostics, err := s.diagnose(ctx, snapshot)
+	diagnostics, err := s.diagnose(ctx, snapshot, true)
 	if err != nil {
 		if ctx.Err() == nil {
 			event.Error(ctx, "warning: while diagnosing snapshot", err, snapshot.Labels()...)
@@ -333,7 +333,7 @@ func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []
 	return diags, nil
 }
 
-func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMap, error) {
+func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot, push bool) (diagMap, error) {
 	ctx, done := event.Start(ctx, "server.diagnose", snapshot.Labels()...)
 	defer done()
 
@@ -342,14 +342,11 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMa
 	// job to de-dup and limit resource consumption? In any case this
 	// function spends most its time waiting for awaitLoaded, at
 	// least initially.
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case s.diagnosticsSema <- struct{}{}:
+	run, err := s.diagnosticsGate.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
-	defer func() {
-		<-s.diagnosticsSema
-	}()
+	defer run.finish()
 
 	var (
 		diagnosticsMu sync.Mutex
@@ -427,6 +424,13 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMa
 		statusErr = nil
 	}
 	s.updateCriticalErrorStatus(ctx, snapshot, statusErr)
+
+	// A keeper waits for the same initialization and error reporting as an
+	// editor. Its MCP requests compute workspace and file diagnostics directly
+	// from the live snapshot. Only unbundled quick fixes need the push cache.
+	if push && s.deferInitialDiagnostics(snapshot) {
+		return diagnostics, nil
+	}
 
 	// Diagnose template (.tmpl) files.
 	tmplReports := template.Diagnostics(snapshot)
@@ -519,17 +523,17 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMa
 	// merged before they can be reported.
 	var pkgDiags, analysisDiags diagMap
 	// Collect package diagnostics.
-	wg.Go(func() {
+	check := func() {
 		var err error
 		pkgDiags, err = snapshot.PackageDiagnostics(ctx, moremaps.KeySlice(toDiagnose)...)
 		if err != nil {
 			event.Error(ctx, "warning: diagnostics failed", err, snapshot.Labels()...)
 		}
-	})
+	}
 
 	// Get diagnostics from analysis framework.
 	// This includes type-error analyzers, which suggest fixes to compiler errors.
-	wg.Go(func() {
+	analyze := func() {
 		var err error
 		// TODO(rfindley): here and above, we should avoid using the first result
 		// if err is non-nil (though as of today it's OK).
@@ -556,9 +560,16 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot) (diagMa
 			event.Error(ctx, "warning: analyzing package", err, append(snapshot.Labels(), label.Package.Of(keys.Join(moremaps.KeySlice(toDiagnose))))...)
 			return
 		}
-	})
+	}
 
-	wg.Wait()
+	run.schedule(ctx, &wg, push && len(toAnalyze) == 1 && len(toDiagnose) > 1, check, analyze)
+
+	// All status updates are complete. A newer snapshot can now join
+	// dependency checks if this one is canceled inside the type checker.
+	run.wait(ctx, wg.Wait)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Merge analysis diagnostics with package diagnostics, and store the
 	// resulting analysis diagnostics.

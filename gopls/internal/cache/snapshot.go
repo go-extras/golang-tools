@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"weak"
 
 	"golang.org/x/tools/go/types/objectpath"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -101,6 +103,11 @@ type Snapshot struct {
 	// view.initializationSema.
 	initialized bool
 
+	// The initial load flags belong to this snapshot alone. Never copy them
+	// across a file change, even if initialization itself is inherited.
+	initialModule  bool
+	initialSources bool
+
 	// initialErr holds the last error resulting from initialization. If
 	// initialization fails, we only retry when the workspace modules change,
 	// to avoid too many go/packages calls.
@@ -126,6 +133,14 @@ type Snapshot struct {
 	// files maps file URIs to their corresponding FileHandles.
 	// It may invalidated when a file's content changes.
 	files *fileMap
+
+	// Do not clone this map. The next snapshot may use the same metadata
+	// for different file contents, including unsaved edits.
+	symbols snapshotSymbols
+
+	// Searches include workspace membership and ranking. A metadata load
+	// drops this table even when the file contents did not change.
+	symbolSearches *symbolSearchCache
 
 	// packages maps a packageKey to a *packageHandle.
 	// It may be invalidated when a file's content changes.
@@ -200,6 +215,10 @@ type Snapshot struct {
 	typeCheckMu sync.Mutex
 	batchRef    int
 	batch       *typeCheckBatch
+
+	// Import-only results can serve another request on this snapshot, as
+	// long as GC has not reclaimed them. Never copy this slot in clone.
+	lastImports weak.Pointer[typeCheckBatch]
 }
 
 var _ memoize.RefCounted = (*Snapshot)(nil) // snapshots are reference-counted
@@ -486,7 +505,11 @@ func (s *Snapshot) GoCommandInvocation(allowNetwork AllowNetwork, dir, verb stri
 	}
 
 	// Write overlay files for unsaved editor buffers.
-	overlay, cleanup, err := gocommand.WriteOverlays(s.buildOverlays())
+	contents, err := s.buildOverlays(inv.Env...)
+	if err != nil {
+		return nil, nil, err
+	}
+	overlay, cleanup, err := gocommand.WriteOverlays(contents)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -497,7 +520,7 @@ func (s *Snapshot) GoCommandInvocation(allowNetwork AllowNetwork, dir, verb stri
 // buildOverlays returns a new mapping from logical file name to
 // effective content, for each unsaved editor buffer, in the same form
 // as [packages.Cfg]'s Overlay field.
-func (s *Snapshot) buildOverlays() map[string][]byte {
+func (s *Snapshot) buildOverlays(environment ...string) (map[string][]byte, error) {
 	overlays := make(map[string][]byte)
 	for _, overlay := range s.Overlays() {
 		if overlay.saved {
@@ -508,7 +531,39 @@ func (s *Snapshot) buildOverlays() map[string][]byte {
 		// sure this doesn't matter.
 		overlays[overlay.URI().Path()] = overlay.content
 	}
-	return overlays
+	if os.Getenv("GOPLSD_MCP_TOKEN_FILE") != "" {
+		work := ""
+		if s.view.typ == GoWorkView {
+			work = s.view.gowork.Path()
+		}
+		// The last invocation override wins, including GOWORK=off. A view
+		// can remember an ancestor go.work even when workspace mode is off.
+		for _, item := range environment {
+			if value, ok := strings.CutPrefix(item, "GOWORK="); ok {
+				switch value {
+				case "off":
+					work = ""
+				case "":
+					work = s.view.gowork.Path()
+				default:
+					work = value
+				}
+			}
+		}
+		if work != "" {
+			if !filepath.IsAbs(work) {
+				return nil, fmt.Errorf("private workspace path must be absolute")
+			}
+			// An exact-content overlay makes Go refuse workspace checksum writes.
+			path := work + ".sum"
+			contents, err := privateWorkspaceChecksum(path)
+			if err != nil {
+				return nil, err
+			}
+			overlays[path] = contents
+		}
+	}
+	return overlays, nil
 }
 
 // Overlays returns the set of overlays at this snapshot.
@@ -525,13 +580,17 @@ func (s *Snapshot) Overlays() []*overlay {
 // Package data kinds, identifying various package data that may be stored in
 // the file cache.
 const (
-	xrefsKind       = "xrefs"
-	methodSetsKind  = "methodsets"
-	testsKind       = "tests"
-	exportDataKind  = "export"
-	diagnosticsKind = "diagnostics"
-	typerefsKind    = "typerefs"
-	symbolsKind     = "symbols"
+	xrefsKind            = "xrefs"
+	sharedXrefsKind      = "shared-xrefs-v1"
+	methodSetsKind       = "methodsets"
+	sharedMethodSetsKind = "shared-methodsets-v1"
+	testsKind            = "tests-v2"
+	sharedTestsKind      = "shared-tests-v1"
+	exportDataKind       = "export"
+	diagnosticsKind      = "diagnostics"
+	sharedCleanKind      = "shared-clean-v1"
+	typerefsKind         = "typerefs"
+	symbolsKind          = "symbols"
 )
 
 // PackageDiagnostics returns diagnostics for files contained in specified
@@ -553,6 +612,14 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 		}
 	}
 	pre := func(_ int, ph *packageHandle) bool {
+		// Equivalent worktrees can reuse a clean parse and type check.
+		// Load diagnostics still come from this snapshot's own metadata.
+		if ph.shareable && sharing.enabled.Load() {
+			if diags, ok := filecache.GetOrFatal(sharedCleanKind, ph.sharedResultKey, decodeDiagnostics); ok && len(diags) == 0 {
+				collect(ph.loadDiagnostics)
+				return false
+			}
+		}
 		if diags, ok := filecache.GetOrFatal(diagnosticsKind, ph.key, decodeDiagnostics); ok {
 			collect(ph.loadDiagnostics)
 			collect(diags)
@@ -567,6 +634,15 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 	return perFile, s.forEachPackage(ctx, ids, pre, post)
 }
 
+// indexCacheKey selects a shared key only for indexes whose positions use
+// compiled file numbers. The shared key covers their order and content.
+func indexCacheKey(ph *packageHandle, local, shared string) (string, file.Hash) {
+	if ph.shareable && sharing.enabled.Load() {
+		return shared, ph.sharedResultKey
+	}
+	return local, ph.key
+}
+
 // References returns cross-reference indexes for the specified packages.
 //
 // If these indexes cannot be loaded from cache, the requested packages may
@@ -579,7 +655,8 @@ func (s *Snapshot) References(ctx context.Context, ids ...PackageID) ([]xrefInde
 
 	indexes := make([]xrefIndex, len(ids))
 	pre := func(i int, ph *packageHandle) bool {
-		if idx, ok := filecache.GetOrFatal(xrefsKind, ph.key, xrefs.Decode); ok {
+		kind, key := indexCacheKey(ph, xrefsKind, sharedXrefsKind)
+		if idx, ok := filecache.GetOrFatal(kind, key, xrefs.Decode); ok {
 			indexes[i] = xrefIndex{mp: ph.mp, idx: idx}
 			return false
 		}
@@ -613,17 +690,15 @@ func (s *Snapshot) MethodSets(ctx context.Context, ids ...PackageID) ([]*methods
 
 	indexes := make([]*methodsets.Index, len(ids))
 	pre := func(i int, ph *packageHandle) bool {
-		pkgPath := ph.mp.PkgPath // capture for decode closure
-		if idx, ok := filecache.GetOrFatal(methodSetsKind, ph.key, func(data []byte) *methodsets.Index {
-			return methodsets.Decode(pkgPath, data)
-		}); ok {
-			indexes[i] = idx
+		kind, key := indexCacheKey(ph, methodSetsKind, sharedMethodSetsKind)
+		if data, ok := filecache.GetOrFatal(kind, key, methodsets.Decode); ok {
+			indexes[i] = data.Bind(ph.mp)
 			return false
 		}
 		return true
 	}
 	post := func(i int, pkg *Package) {
-		indexes[i] = pkg.pkg.methodsets(&enc)
+		indexes[i] = pkg.pkg.methodsets(&enc).Bind(pkg.metadata)
 	}
 	return indexes, s.forEachPackage(ctx, ids, pre, post)
 }
@@ -639,14 +714,15 @@ func (s *Snapshot) Tests(ctx context.Context, ids ...PackageID) ([]*testfuncs.In
 
 	indexes := make([]*testfuncs.Index, len(ids))
 	pre := func(i int, ph *packageHandle) bool {
-		if idx, ok := filecache.GetOrFatal(testsKind, ph.key, testfuncs.Decode); ok {
-			indexes[i] = idx
+		kind, key := indexCacheKey(ph, testsKind, sharedTestsKind)
+		if data, ok := filecache.GetOrFatal(kind, key, testfuncs.Decode); ok {
+			indexes[i] = data.Bind(ph.mp)
 			return false
 		}
 		return true
 	}
 	post := func(i int, pkg *Package) {
-		indexes[i] = pkg.pkg.tests()
+		indexes[i] = pkg.pkg.tests().Bind(pkg.metadata)
 	}
 	return indexes, s.forEachPackage(ctx, ids, pre, post)
 }
@@ -1140,23 +1216,36 @@ func (s lockedSnapshot) ReadFile(ctx context.Context, uri protocol.DocumentURI) 
 
 // preloadFiles delegates to the view FileSource to read the requested uris in
 // parallel, without holding the snapshot lock.
-func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI) {
+func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI, warmSymbols bool) {
 	files := make([]file.Handle, len(uris))
+	// Most reads during a second attach are memoized. Keep the same
+	// I/O bound without starting a goroutine per workspace file.
 	var wg sync.WaitGroup
-	iolimit := make(chan struct{}, 20) // I/O concurrency limiting semaphore
-	for i, uri := range uris {
-		wg.Add(1)
-		iolimit <- struct{}{}
-		go func(i int, uri protocol.DocumentURI) {
-			defer wg.Done()
-			fh, err := s.view.fs.ReadFile(ctx, uri)
-			<-iolimit
-			if err != nil && ctx.Err() == nil {
-				event.Error(ctx, fmt.Sprintf("reading %s", uri), err)
-				return
+	var next atomic.Int64
+	for range min(len(uris), 20) {
+		wg.Go(func() {
+			for {
+				i := next.Add(1) - 1
+				if i >= int64(len(uris)) {
+					return
+				}
+				uri := uris[i]
+				fh, err := s.view.fs.ReadFile(ctx, uri)
+				if err != nil && ctx.Err() == nil {
+					event.Error(ctx, fmt.Sprintf("reading %s", uri), err)
+					continue
+				}
+				files[i] = fh
+				// Build file-local declaration tables while fetching the first
+				// clean list. Coalesce identical files across sessions. A failed
+				// lookup leaves the usual lazy search path responsible for it.
+				if pc := s.view.parseCache; warmSymbols && pc != nil && pc.symbols != nil {
+					if disk, ok := fh.(*diskFile); ok && disk.err == nil && strings.HasSuffix(string(uri), ".go") {
+						_, _ = pc.symbols.lookup(ctx, pc, disk)
+					}
+				}
 			}
-			files[i] = fh
-		}(i, uri)
+		})
 	}
 	wg.Wait()
 
@@ -1204,6 +1293,22 @@ func (s *Snapshot) InitializationError() *InitializationError {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.initialErr
+}
+
+// CleanInitialModule reports a completed first module load with no reported
+// package errors. It says nothing about the source or type-checking results.
+func (s *Snapshot) CleanInitialModule() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sequenceID == 0 && s.initialized && s.initialErr == nil && s.initialModule
+}
+
+// CleanInitialSources reports whether this view's first snapshot finished
+// a complete module load using the shared pure-Go metadata path.
+func (s *Snapshot) CleanInitialSources() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sequenceID == 0 && s.initialized && s.initialErr == nil && s.initialSources
 }
 
 // awaitLoaded awaits initialization and package reloading, and returns

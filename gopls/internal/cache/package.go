@@ -65,29 +65,44 @@ type syntaxPackage struct {
 	_xrefs    *xrefs.Index // only used by the xrefs method
 
 	methodsetsOnce sync.Once
-	_methodsets    *methodsets.Index // only used by the methodsets method
+	_methodsets    *methodsets.Data // only used by the methodsets method
 
 	testsOnce sync.Once
-	_tests    *testfuncs.Index // only used by the tests method
+	_tests    *testfuncs.Data // only used by the tests method
+
+	// shared is the shared result that this package was checked into or
+	// bound from, if any. It keeps that result alive for other sessions.
+	shared *sharedCore
 }
 
 func (p *syntaxPackage) xrefs(enc *objectpath.Encoder) *xrefs.Index {
+	if p.shared != nil && p != p.shared.pkg {
+		// The shared package preserves compiled file order. The index stores
+		// file indexes and ranges; Lookup resolves them using local metadata.
+		return p.shared.pkg.xrefs(enc)
+	}
 	p.xrefsOnce.Do(func() {
 		p._xrefs = xrefs.NewIndex(enc, p.types, p.typesInfo, p.compiledGoFiles, p.asmFiles)
 	})
 	return p._xrefs
 }
 
-func (p *syntaxPackage) methodsets(enc *objectpath.Encoder) *methodsets.Index {
+func (p *syntaxPackage) methodsets(enc *objectpath.Encoder) *methodsets.Data {
+	if p.shared != nil && p != p.shared.pkg {
+		return p.shared.pkg.methodsets(enc)
+	}
 	p.methodsetsOnce.Do(func() {
-		p._methodsets = methodsets.NewIndex(enc, p.fset, p.types)
+		p._methodsets = methodsets.NewData(enc, p.fset, p.types, p.compiledGoFiles)
 	})
 	return p._methodsets
 }
 
-func (p *syntaxPackage) tests() *testfuncs.Index {
+func (p *syntaxPackage) tests() *testfuncs.Data {
+	if p.shared != nil && p != p.shared.pkg {
+		return p.shared.pkg.tests()
+	}
 	p.testsOnce.Do(func() {
-		p._tests = testfuncs.NewIndex(p.compiledGoFiles, p.typesInfo)
+		p._tests = testfuncs.NewData(p.compiledGoFiles, p.typesInfo)
 	})
 	return p._tests
 }

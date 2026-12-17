@@ -121,6 +121,10 @@ const (
 	// NeedTarget adds Target.
 	NeedTarget
 
+	// trySourceFiles lets gopls use the selected source files when the
+	// Go command has no compiler-generated files or imports to add.
+	trySourceFiles
+
 	// Be sure to update loadmode_string.go when adding new items!
 )
 
@@ -540,6 +544,10 @@ type Package struct {
 	// depsErrors is the DepsErrors field from the go list response, if any.
 	depsErrors []*packagesinternal.PackageError
 
+	// sourceList is true only for the built-in driver's complete,
+	// error-free metadata response without compiler-generated inputs.
+	sourceList bool
+
 	// exportDataError is the error encountered reading export data, if any.
 	// Decoding export data should ordinarily be infallible, so this typically
 	// indicates a producer/consumer version skew.
@@ -572,8 +580,10 @@ func init() {
 	packagesinternal.GetDepsErrors = func(p any) []*packagesinternal.PackageError {
 		return p.(*Package).depsErrors
 	}
+	packagesinternal.FromSourceList = func(p any) bool { return p.(*Package).sourceList }
 	packagesinternal.TypecheckCgo = int(typecheckCgo)
 	packagesinternal.DepsErrors = int(needInternalDepsErrors)
+	packagesinternal.TrySourceFiles = int(trySourceFiles)
 }
 
 // An Error describes a problem with a package's metadata, syntax, or types.
