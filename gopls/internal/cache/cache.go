@@ -59,16 +59,36 @@ import (
 //
 // For more details on this technique, see:
 // https://blog.twitch.tv/en/2019/04/10/go-memory-ballast-how-i-learnt-to-stop-worrying-and-love-the-heap/
-var ballast = make([]byte, 100*1e6)
+//
+// goplsd: the ballast is allocated by the first New, not at package
+// initialization. A goplsd binary links this package into every command,
+// including relays and short CLI calls that never create a cache, and those
+// must not carry 100 MB that is sometimes resident from the start.
+var (
+	ballastMu       sync.Mutex
+	ballast         []byte
+	ballastReleased bool
+)
 
-// ReleaseBallast drops the ballast for a host that sets its own collection
-// policy. The ballast counts as live heap, so the runtime may keep that many
-// more freed pages resident after the host has asked it to return idle memory.
-func ReleaseBallast() {
-	releaseBallast.Do(func() { ballast = nil })
+// holdBallast allocates the ballast unless a host has released it.
+func holdBallast() {
+	ballastMu.Lock()
+	defer ballastMu.Unlock()
+	if ballast == nil && !ballastReleased {
+		ballast = make([]byte, 100*1e6)
+	}
 }
 
-var releaseBallast sync.Once
+// ReleaseBallast drops the ballast for a host that sets its own collection
+// policy, and keeps later caches from allocating it. The ballast counts as
+// live heap, so the runtime may keep that many more freed pages resident
+// after the host has asked it to return idle memory.
+func ReleaseBallast() {
+	ballastMu.Lock()
+	defer ballastMu.Unlock()
+	ballastReleased = true
+	ballast = nil
+}
 
 // New Creates a new cache for gopls operation results, using the given file
 // set, shared store, and session options.
@@ -77,6 +97,7 @@ var releaseBallast sync.Once
 // (and they must always be used together), otherwise it may be possible to get
 // cached data referencing token.Pos values not mapped by the FileSet.
 func New(store *memoize.Store) *Cache {
+	holdBallast()
 	index := atomic.AddInt64(&cacheIndex, 1)
 
 	if store == nil {
