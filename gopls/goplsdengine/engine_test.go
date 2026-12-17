@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,4 +188,13 @@ func TestNewReleasesBallast(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("child test failed: %v\n%s", err, out)
 	}
+}
+
+// Hosts may create engines from several goroutines. Run with -race.
+func TestNewConcurrently(t *testing.T) {
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { goplsdengine.New() })
+	}
+	wg.Wait()
 }

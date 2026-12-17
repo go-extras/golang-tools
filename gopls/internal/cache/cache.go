@@ -7,6 +7,7 @@ package cache
 import (
 	"reflect"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/tools/gopls/internal/protocol/command"
@@ -64,8 +65,10 @@ var ballast = make([]byte, 100*1e6)
 // policy. The ballast counts as live heap, so the runtime may keep that many
 // more freed pages resident after the host has asked it to return idle memory.
 func ReleaseBallast() {
-	ballast = nil
+	releaseBallast.Do(func() { ballast = nil })
 }
+
+var releaseBallast sync.Once
 
 // New Creates a new cache for gopls operation results, using the given file
 // set, shared store, and session options.
