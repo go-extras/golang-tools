@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/telemetry"
-	"golang.org/x/telemetry/counter"
 	"golang.org/x/tools/gopls/internal/protocol"
+	goplstelemetry "golang.org/x/tools/gopls/internal/telemetry"
 	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 )
@@ -174,11 +174,11 @@ func (s *server) maybePromptForTelemetry(ctx context.Context, enabled bool) {
 		//
 		// But record this in telemetry, in case some users enable telemetry by
 		// other means.
-		counter.New("gopls/telemetryprompt/corrupted").Inc()
+		goplstelemetry.Counter("gopls/telemetryprompt/corrupted").Inc()
 		return
 	}
 
-	counter.New(fmt.Sprintf("gopls/telemetryprompt/attempts:%d", attempts)).Inc()
+	goplstelemetry.Counter(fmt.Sprintf("gopls/telemetryprompt/attempts:%d", attempts)).Inc()
 
 	// Check terminal conditions.
 
@@ -190,7 +190,7 @@ func (s *server) maybePromptForTelemetry(ctx context.Context, enabled bool) {
 		// counter file at the time telemetry is enabled, we'd never upload it,
 		// because we exclude any counter files that overlap with a time period
 		// that has telemetry uploading is disabled.
-		counter.New("gopls/telemetryprompt/accepted").Inc()
+		goplstelemetry.Counter("gopls/telemetryprompt/accepted").Inc()
 		return
 	}
 	if state == pNo {
@@ -199,14 +199,14 @@ func (s *server) maybePromptForTelemetry(ctx context.Context, enabled bool) {
 		// other means later on. If we see a significant number of users that have
 		// accepted telemetry but declined the prompt, it may be an indication that
 		// the prompt is not working well.
-		counter.New("gopls/telemetryprompt/declined").Inc()
+		goplstelemetry.Counter("gopls/telemetryprompt/declined").Inc()
 		return
 	}
 	if attempts >= 5 { // pPending or pFailed
 		// We've tried asking enough; give up. Record that the prompt expired, in
 		// case the user decides to enable telemetry by other means later on.
 		// (see also the pNo case).
-		counter.New("gopls/telemetryprompt/expired").Inc()
+		goplstelemetry.Counter("gopls/telemetryprompt/expired").Inc()
 		return
 	}
 

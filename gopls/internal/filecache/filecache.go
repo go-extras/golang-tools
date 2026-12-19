@@ -38,7 +38,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/telemetry/counter"
+	"golang.org/x/tools/gopls/internal/telemetry"
 	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/util/lru"
 	"golang.org/x/tools/internal/collection/set"
@@ -64,7 +64,7 @@ func Start() {
 		// either re-create it or just fail the RPC with an
 		// informative error and terminate the process.
 		if _, err := Get("nonesuch", [32]byte{}, Bytes); err != nil && err != ErrNotFound {
-			counter.Inc("gopls/nocache")
+			telemetry.Counter("gopls/nocache").Inc()
 			log.Fatalf("gopls cannot access its persistent index (disk full?): %v", err)
 		}
 	}()
