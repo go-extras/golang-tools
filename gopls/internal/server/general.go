@@ -22,7 +22,6 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/telemetry/counter"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/debug"
 	debuglog "golang.org/x/tools/gopls/internal/debug/log"
@@ -351,7 +350,7 @@ func (s *server) checkViewGoVersions() {
 			oldestVersion, fromBuild = viewVersion, false
 		}
 		if viewVersion >= 0 {
-			counter.Inc(fmt.Sprintf("gopls/goversion:1.%d", viewVersion))
+			telemetry.Counter(fmt.Sprintf("gopls/goversion:1.%d", viewVersion)).Inc()
 		}
 	}
 
@@ -659,13 +658,13 @@ func (s *server) newFolder(ctx context.Context, folder protocol.DocumentURI, nam
 	// Increment folder counters.
 	switch {
 	case env.GOTOOLCHAIN == "auto" || strings.Contains(env.GOTOOLCHAIN, "+auto"):
-		counter.Inc("gopls/gotoolchain:auto")
+		telemetry.Counter("gopls/gotoolchain:auto").Inc()
 	case env.GOTOOLCHAIN == "path" || strings.Contains(env.GOTOOLCHAIN, "+path"):
-		counter.Inc("gopls/gotoolchain:path")
+		telemetry.Counter("gopls/gotoolchain:path").Inc()
 	case env.GOTOOLCHAIN == "local": // local+auto and local+path handled above
-		counter.Inc("gopls/gotoolchain:local")
+		telemetry.Counter("gopls/gotoolchain:local").Inc()
 	default:
-		counter.Inc("gopls/gotoolchain:other")
+		telemetry.Counter("gopls/gotoolchain:other").Inc()
 	}
 
 	// Record whether a driver is in use so that it appears in the
@@ -676,7 +675,7 @@ func (s *server) newFolder(ctx context.Context, folder protocol.DocumentURI, nam
 	// strong clue. See #60890 for an example of an issue where
 	// this information would have been helpful.
 	if env.EffectiveGOPACKAGESDRIVER != "" {
-		counter.Inc("gopls/gopackagesdriver")
+		telemetry.Counter("gopls/gopackagesdriver").Inc()
 	}
 
 	return &cache.Folder{
@@ -734,7 +733,7 @@ func (s *server) eventuallyShowMessage(ctx context.Context, msg *protocol.ShowMe
 func (s *server) handleOptionResult(ctx context.Context, applied []telemetry.CounterPath, optionErrors []error) {
 	for _, path := range applied {
 		path = append(settings.CounterPath{"gopls", "setting"}, path...)
-		counter.Inc(path.FullName())
+		telemetry.Counter(path.FullName()).Inc()
 	}
 
 	var warnings, errs []string
@@ -892,7 +891,7 @@ func recordClientInfo(clientName string) {
 		// TODO: add 'gopls-cli' once telemetry proposal is approved.
 	} {
 		if strings.HasPrefix(clientName, cli.clientNamePrefix) {
-			counter.Inc(cli.telemetryKey)
+			telemetry.Counter(cli.telemetryKey).Inc()
 			return
 		}
 	}
@@ -901,7 +900,7 @@ func recordClientInfo(clientName string) {
 	// client name, but also fall through to count it as
 	// ":other" for collection.
 	if clientName != "" {
-		counter.New(fmt.Sprintf("gopls/client-other:%s", clientName)).Inc()
+		telemetry.Counter(fmt.Sprintf("gopls/client-other:%s", clientName)).Inc()
 	}
-	counter.Inc("gopls/client:other")
+	telemetry.Counter("gopls/client:other").Inc()
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"golang.org/x/telemetry/counter"
+	"golang.org/x/tools/gopls/internal/telemetry"
 )
 
 // Proposed counters for evaluating usage of the Go MCP Server. These counters
@@ -28,5 +29,5 @@ func countSubcommand(cmd command) {
 		return
 	}
 	bucket := strings.ReplaceAll(strings.TrimPrefix(cmdPath(cmd), "gopls "), " ", "-")
-	counter.Inc("gopls/subcommand:" + bucket)
+	telemetry.Counter("gopls/subcommand:" + bucket).Inc()
 }

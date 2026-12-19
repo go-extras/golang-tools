@@ -26,7 +26,6 @@ import (
 
 	"github.com/fatih/gomodifytags/modifytags"
 	"golang.org/x/mod/modfile"
-	"golang.org/x/telemetry/counter"
 	"golang.org/x/tools/go/ast/astutil"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -38,6 +37,7 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/protocol/command"
 	"golang.org/x/tools/gopls/internal/settings"
+	"golang.org/x/tools/gopls/internal/telemetry"
 	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/util/tokeninternal"
 	"golang.org/x/tools/gopls/internal/vulncheck"
@@ -75,7 +75,7 @@ func (s *server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 		if err := json.Unmarshal(last, &meta); err == nil && meta.Source != "" {
 			commandName := strings.TrimPrefix(params.Command, "gopls.")
 			counterName := fmt.Sprintf("gopls/cmd/source:%s-%s", commandName, meta.Source)
-			counter.New(counterName).Inc()
+			telemetry.Counter(counterName).Inc()
 			params.Arguments = params.Arguments[:len(params.Arguments)-1]
 		}
 	}
@@ -83,7 +83,7 @@ func (s *server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 	if len(params.FormAnswers) != 0 {
 		commandName := strings.TrimPrefix(params.Command, "gopls.")
 		counterName := fmt.Sprintf("gopls/interactive/command:%s", commandName)
-		counter.New(counterName).Inc()
+		telemetry.Counter(counterName).Inc()
 	}
 
 	handler := &commandHandler{
@@ -317,7 +317,7 @@ func (*commandHandler) AddTelemetryCounters(_ context.Context, args command.AddT
 		if n == "" || v < 0 {
 			continue
 		}
-		counter.Add("fwd/"+n, v)
+		telemetry.Counter("fwd/" + n).Add(v)
 	}
 	return nil
 }
