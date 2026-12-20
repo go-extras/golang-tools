@@ -261,3 +261,59 @@ func (h fakeFileHandle) Identity() file.Identity {
 		Hash: h.hash,
 	}
 }
+
+// Mix completed and new parses in a fresh FileSet, including a duplicate
+// handle. Completed parses still have to honor cancellation.
+func TestParseCacheMixedHits(t *testing.T) {
+	skipIfNoParseCache(t)
+	c := newParseCache(0)
+	defer c.stop()
+	fhs := dummyFileHandles(3)
+	warm, err := c.parseFiles(t.Context(), token.NewFileSet(), parsego.Full, false, fhs[0], fhs[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := token.NewFileSet()
+	got, err := c.parseFiles(t.Context(), set, parsego.Full, false, fhs[2], fhs[1], fhs[0], fhs[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0] != warm[1] || got[1].URI != fhs[1].URI() || got[2] != warm[0] || got[3] != warm[1] {
+		t.Fatal("mixed parse lost order or failed to reuse a completed parse")
+	}
+	for i, pgf := range got {
+		if set.File(pgf.File.Pos()) != pgf.Tok {
+			t.Errorf("missing token file for input %d", i)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceled, err := c.parseFiles(ctx, token.NewFileSet(), parsego.Full, false, fhs...)
+	if err != context.Canceled {
+		t.Fatalf("completed parses with canceled context: got %v, want context.Canceled", err)
+	}
+	for i, pgf := range canceled {
+		if pgf != nil {
+			t.Errorf("canceled parse returned input %d", i)
+		}
+	}
+}
+
+func BenchmarkParseFilesHot(b *testing.B) {
+	if bits.UintSize == 32 {
+		b.Skip("no parse cache on 32-bit platforms")
+	}
+	ctx := b.Context()
+	c := newParseCache(0)
+	defer c.stop()
+	fhs := dummyFileHandles(64)
+	if _, err := c.parseFiles(ctx, token.NewFileSet(), parsego.Full, false, fhs...); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.parseFiles(ctx, token.NewFileSet(), parsego.Full, false, fhs...); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

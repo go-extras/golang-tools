@@ -401,6 +401,15 @@ func (c *parseCache) parseFiles(ctx context.Context, fset *token.FileSet, mode p
 		if promise == nil {
 			continue
 		}
+		// Most files already have a completed parse when only one file
+		// changed. Reuse it inline, with the same cancellation check
+		// as Promise.Get. Only outstanding parses need workers.
+		if ctx.Err() == nil {
+			if result := promise.Cached(); result != nil {
+				pgfs[i] = result.(*parsego.File)
+				continue
+			}
+		}
 		i := i
 		promise := promise
 		g.Go(func() error {
