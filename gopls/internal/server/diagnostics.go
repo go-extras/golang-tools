@@ -519,6 +519,10 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot, push bo
 		store("collecting compiler optimization details", compilerOptDetailsDiags, err)
 	})
 
+	if push && !s.keeper && len(toAnalyze) == 0 && ctx.Err() == nil {
+		snapshot.PrepareDependencyFacts(workspacePkgs)
+	}
+
 	// Package diagnostics and analysis diagnostics must both be computed and
 	// merged before they can be reported.
 	var pkgDiags, analysisDiags diagMap

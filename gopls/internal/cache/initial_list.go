@@ -21,11 +21,14 @@ import (
 // initialLists hands the result of a clean module query from one live view
 // to one other view. Only the read-only outputs of the built-in source
 // driver are shared. Each consumer still constructs its own metadata graph,
-// file handles, filters and diagnostics. There is no reuse across checkouts.
+// file handles, filters and diagnostics. Package lists never cross checkouts.
+// The same lock tracks editor lifetimes for optional analysis preparation.
 type initialLists struct {
-	verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)
-	mu     sync.Mutex
-	byRoot map[string]initialList
+	verify    func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)
+	mu        sync.Mutex
+	byRoot    map[string]initialList
+	facts     map[string]*factGroup
+	preparing bool // at most one speculative analysis per cache
 }
 
 type initialList struct {
@@ -50,6 +53,7 @@ func (l *initialLists) forget(v *View) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	v.listClosed = true
+	l.forgetFacts(v)
 	for root, list := range l.byRoot {
 		if list.owner == v {
 			delete(l.byRoot, root)

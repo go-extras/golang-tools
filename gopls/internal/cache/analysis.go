@@ -112,12 +112,20 @@ const AnalysisProgressTitle = "Analyzing Dependencies"
 //
 // Notifications of progress may be sent to the optional reporter.
 func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Package, reporter *progress.Tracker) ([]*Diagnostic, error) {
+	return s.analyze(ctx, moremaps.KeySlice(pkgs), pkgs, reporter)
+}
+
+// analyze computes the graph reachable from ids. Only packages in pkgs
+// need the full set of analyzers and may contribute diagnostics. A pass
+// preparing import facts uses nil for pkgs throughout, including when
+// consulting resident summaries and memoizing analysis keys.
+func (s *Snapshot) analyze(ctx context.Context, ids []PackageID, pkgs map[PackageID]*metadata.Package, reporter *progress.Tracker) ([]*Diagnostic, error) {
 	start := time.Now() // for progress reporting
 
 	var tagStr string // sorted comma-separated list of PackageIDs
 	{
-		keys := make([]string, 0, len(pkgs))
-		for id := range pkgs {
+		keys := make([]string, 0, len(ids))
+		for _, id := range ids {
 			keys = append(keys, string(id))
 		}
 		sort.Strings(keys)
@@ -166,11 +174,13 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 		}
 	}
 	facty = requiredAnalyzers(facty)
+	if len(pkgs) == 0 && len(facty) == 0 {
+		return nil, nil
+	}
 
 	batch, release := s.acquireTypeChecking()
 	defer release()
 
-	ids := moremaps.KeySlice(pkgs)
 	handles, err := s.getPackageHandles(ctx, ids)
 	if err != nil {
 		return nil, err
@@ -249,15 +259,17 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 		return an, nil
 	}
 
-	// For root packages, we run the enabled set of analyzers.
+	// Only diagnostics roots run the complete set of enabled analyzers.
 	var roots []*analysisNode
-	for id := range pkgs {
+	for _, id := range ids {
 		root, err := makeNode(nil, id)
 		if err != nil {
 			return nil, err
 		}
-		root.analyzers = enabledAnalyzers
-		roots = append(roots, root)
+		if _, full := pkgs[id]; full {
+			root.analyzers = enabledAnalyzers
+			roots = append(roots, root)
+		}
 	}
 
 	// Progress reporting. If supported, gopls reports progress on analysis
