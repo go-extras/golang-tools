@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -18,6 +19,27 @@ import (
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/internal/testenv"
 )
+
+func TestFactPreparationParallelism(t *testing.T) {
+	facts := analysisLimiter(nil)
+	request := analysisLimiter(map[PackageID]*metadata.Package{"example.com/editor": {}})
+	if got := cap(facts); got != 1 {
+		t.Fatalf("fact preparation can run %d packages at once, want 1", got)
+	}
+	if got, want := cap(request), runtime.GOMAXPROCS(0); got != want {
+		t.Fatalf("diagnostic limit = %d, want %d", got, want)
+	}
+	// A full speculative queue must not block a requested analysis,
+	// even on a single processor.
+	facts <- unit{}
+	for range cap(request) {
+		select {
+		case request <- unit{}:
+		default:
+			t.Fatal("fact preparation took a slot from the request")
+		}
+	}
+}
 
 func TestFactPreparationLifetime(t *testing.T) {
 	var l initialLists
