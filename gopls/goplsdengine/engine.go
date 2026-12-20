@@ -103,6 +103,17 @@ func (e *Engine) SetSourceVerifier(verify func(context.Context, string, string, 
 	e.cache.SetSourceVerifier(verify)
 }
 
+// SetModuleVerifier enables source-list handoffs between sibling checkouts.
+// As with SetSourceVerifier, call it before serving any sessions. In
+// addition to the local identity and fence, the verifier reports a digest
+// for the SDK and module cache and an immutable checkout inventory. A nil
+// inventory permits only a same-checkout handoff. The reader accepts a
+// root and relative name and must reject unstable or non-regular input.
+// The cache authenticates the returned bytes against the inventory.
+func (e *Engine) SetModuleVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool), read func(context.Context, string, string) ([]byte, bool)) {
+	e.cache.SetModuleVerifier(verify, read)
+}
+
 // ServeLSP serves one LSP session over conn. It returns when the
 // connection ends or ctx is done.
 func (e *Engine) ServeLSP(ctx context.Context, conn net.Conn) error {

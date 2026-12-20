@@ -21,10 +21,12 @@ import (
 // initialLists hands the result of a clean module query from one live view
 // to one other view. Only the read-only outputs of the built-in source
 // driver are shared. Each consumer still constructs its own metadata graph,
-// file handles, filters and diagnostics. Package lists never cross checkouts.
+// file handles, filters and diagnostics. A sibling module also needs
+// a verified inventory and a relocated list.
 // The same lock tracks editor lifetimes for optional analysis preparation.
 type initialLists struct {
-	verify    func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)
+	read      func(context.Context, string, string) ([]byte, bool)
+	verify    func(context.Context, string, string, string) (inputs, fence [32]byte, inventory listInventory, ok bool)
 	mu        sync.Mutex
 	byRoot    map[string]initialList
 	facts     map[string]*factGroup
@@ -32,9 +34,10 @@ type initialLists struct {
 }
 
 type initialList struct {
-	owner    *View
-	key      listKey
-	packages []*packages.Package
+	owner     *View
+	key       listKey
+	packages  []*packages.Package
+	inventory listInventory
 }
 
 type listKey struct {
@@ -46,7 +49,15 @@ type listKey struct {
 // SetSourceVerifier configures initial module list handoffs before NewSession.
 // A verifier must reject local replacements outside the fingerprinted trees.
 func (c *Cache) SetSourceVerifier(verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)) {
-	c.initialLists.verify = verify
+	c.initialLists.read = nil
+	if verify == nil {
+		c.initialLists.verify = nil
+		return
+	}
+	c.initialLists.verify = func(ctx context.Context, root, sdk, mod string) ([32]byte, [32]byte, listInventory, bool) {
+		key, fence, ok := verify(ctx, root, sdk, mod)
+		return key, fence, listInventory{}, ok
+	}
 }
 
 func (l *initialLists) forget(v *View) {
@@ -75,7 +86,7 @@ func (l *initialLists) take(v *View, key listKey) []*packages.Package {
 	return list.packages
 }
 
-func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package) {
+func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package, inventory listInventory) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Hold at most one graph per checkout, and never keep a view alive
@@ -86,7 +97,7 @@ func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package) {
 	if l.byRoot == nil {
 		l.byRoot = make(map[string]initialList)
 	}
-	l.byRoot[key.root] = initialList{v, key, pkgs}
+	l.byRoot[key.root] = initialList{v, key, pkgs, inventory}
 }
 
 func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, error) {
@@ -94,11 +105,18 @@ func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []l
 	key, eligible := s.listKey(cfg, query, scopes)
 	ctx := cfg.Context
 	var fence [32]byte
+	var inventory listInventory
 	if eligible {
-		key.inputs, fence, eligible = l.verify(ctx, key.root, key.sdk, key.modcache)
+		key.inputs, fence, inventory, eligible = l.verify(ctx, key.root, key.sdk, key.modcache)
 		if eligible && ctx.Err() == nil {
 			if result := l.take(s.view, key); result != nil {
 				return result, nil
+			}
+			if pkgs := l.fromSibling(ctx, s.view, key, inventory); pkgs != nil {
+				// Don't chain relocations. Only a fresh load surrounded by
+				// two matching checks can supply another checkout.
+				l.put(s.view, key, pkgs, listInventory{})
+				return pkgs, nil
 			}
 		}
 	}
@@ -108,8 +126,11 @@ func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []l
 	if eligible && err == nil && ctx.Err() == nil && cleanModuleSources(cfg.Dir, scopes, pkgs) && key.covers(pkgs) {
 		// A scan after loading alone could bind old output to a newer
 		// tree. Both scans must match before offering the result.
-		if after, end, ok := l.verify(ctx, key.root, key.sdk, key.modcache); ok && key.inputs == after && fence == end && ctx.Err() == nil {
-			l.put(s.view, key, pkgs)
+		if after, end, again, ok := l.verify(ctx, key.root, key.sdk, key.modcache); ok && key.inputs == after && fence == end && ctx.Err() == nil {
+			if again.external != inventory.external || !maps.Equal(again.files, inventory.files) {
+				inventory = listInventory{}
+			}
+			l.put(s.view, key, pkgs, inventory)
 		}
 	}
 	return pkgs, err

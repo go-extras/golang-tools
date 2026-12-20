@@ -138,13 +138,13 @@ func TestInitialListShutdown(t *testing.T) {
 	var lists initialLists
 	a, b := new(View), new(View)
 	key := listKey{root: "a"}
-	lists.put(a, key, nil)
+	lists.put(a, key, nil, listInventory{})
 	lists.forget(a)
-	lists.put(a, key, nil)
+	lists.put(a, key, nil, listInventory{})
 	if len(lists.byRoot) != 0 {
 		t.Fatal("retained a closed donor")
 	}
-	lists.put(b, key, nil)
+	lists.put(b, key, nil, listInventory{})
 	lists.forget(a)
 	if lists.byRoot[key.root].owner != b {
 		t.Fatal("closing an old view dropped another donor")
