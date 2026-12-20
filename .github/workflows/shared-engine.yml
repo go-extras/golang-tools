@@ -1,0 +1,46 @@
+name: Shared engine
+
+on:
+  pull_request:
+    branches: [goplsd/v0.25.0]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shared-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: Engine race tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        working-directory: gopls
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go.sum
+            gopls/go.sum
+
+      # The broker pairs both modules at the same commit. Apply its
+      # replacement in this disposable checkout. A global GOWORK or
+      # GOFLAGS override would also affect the workspaces under test.
+      - name: Check that the engine uses this checkout of x/tools
+        run: |
+          go mod edit -replace=golang.org/x/tools=..
+          test "$(go list -mod=readonly -m -f '{{.Dir}}' golang.org/x/tools)" = "$GITHUB_WORKSPACE"
+          go mod verify
+      - name: Vet the shared engine
+        run: go vet -mod=readonly ./internal/cache ./internal/server ./goplsdengine
+      - name: Run cache, server and engine tests with the race detector
+        run: go test -mod=readonly -race -count=1 -p 2 ./internal/cache ./internal/server ./goplsdengine
