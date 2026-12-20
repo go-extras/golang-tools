@@ -115,6 +115,17 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	return s.analyze(ctx, moremaps.KeySlice(pkgs), pkgs, reporter)
 }
 
+// analysisLimiter belongs to one pass. A pass preparing import facts
+// has no diagnostic roots. Let that speculative work run just
+// one package at a time so it cannot fill all shared analysis slots while
+// the next editor is opening a worktree.
+func analysisLimiter(pkgs map[PackageID]*metadata.Package) chan unit {
+	if pkgs == nil {
+		return make(chan unit, 1)
+	}
+	return make(chan unit, runtime.GOMAXPROCS(0))
+}
+
 // analyze computes the graph reachable from ids. Only packages in pkgs
 // need the full set of analyzers and may contribute diagnostics. A pass
 // preparing import facts uses nil for pkgs throughout, including when
@@ -330,15 +341,22 @@ func (s *Snapshot) analyze(ctx context.Context, ids []PackageID, pkgs map[Packag
 	// Note: avoid g.SetLimit here: it makes g.Go stop accepting work, which
 	// prevents workers from enqeuing, and thus finishing, and thus allowing the
 	// group to make progress: deadlock.
-	limiter := make(chan unit, runtime.GOMAXPROCS(0))
+	limiter := analysisLimiter(pkgs)
 	var completed atomic.Int64
 	completed.Store(available)
 
 	var enqueue func(*analysisNode)
 	enqueue = func(an *analysisNode) {
 		g.Go(func() error {
-			limiter <- unit{}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case limiter <- unit{}:
+			}
 			defer func() { <-limiter }()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 
 			// Check to see if we already have a valid cache key. If not, compute it.
 			//
