@@ -494,8 +494,8 @@ var getCacheDir = sync.OnceValues(func() (string, error) {
 	// Start the garbage collector.
 	go gc(goplsDir)
 
-	// Compute the hash of this executable (~20ms) and create a subdirectory.
-	hash, err := hashExecutable()
+	// An embedded host may already have hashed this executable.
+	hash, err := executable.get(hashExecutable)
 	if err != nil {
 		return "", ErrNoCache{fmt.Errorf("can't hash gopls executable: %w", err)}
 	}
@@ -518,6 +518,31 @@ var getCacheDir = sync.OnceValues(func() (string, error) {
 
 	return cacheDir, nil
 })
+
+var executable executableKey
+
+// The first cache access and the host's verified digest can arrive in
+// either order. Never switch directories or recover a failed read by
+// accepting a different identity later in the process.
+type executableKey struct {
+	once sync.Once
+	hash [32]byte
+	err  error
+}
+
+func (k *executableKey) get(read func() ([32]byte, error)) ([32]byte, error) {
+	k.once.Do(func() { k.hash, k.err = read() })
+	return k.hash, k.err
+}
+
+// UseExecutableHash supplies the digest computed by the embedding host.
+func UseExecutableHash(sum [32]byte) bool {
+	if sum == ([32]byte{}) {
+		return false
+	}
+	got, err := executable.get(func() ([32]byte, error) { return sum, nil })
+	return err == nil && got == sum
+}
 
 func hashExecutable() (hash [32]byte, err error) {
 	exe, err := os.Executable()
