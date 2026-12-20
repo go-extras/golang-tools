@@ -100,7 +100,9 @@ func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package, inven
 	l.byRoot[key.root] = initialList{v, key, pkgs, inventory}
 }
 
-func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, error) {
+// loadPackages returns the packages for this snapshot. If finish is
+// non-nil, the caller must call it before releasing the load context.
+func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, func(), error) {
 	l := s.view.initialLists
 	key, eligible := s.listKey(cfg, query, scopes)
 	ctx := cfg.Context
@@ -110,13 +112,13 @@ func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []l
 		key.inputs, fence, inventory, eligible = l.verify(ctx, key.root, key.sdk, key.modcache)
 		if eligible && ctx.Err() == nil {
 			if result := l.take(s.view, key); result != nil {
-				return result, nil
+				return result, nil, nil
 			}
 			if pkgs := l.fromSibling(ctx, s.view, key, inventory); pkgs != nil {
 				// Don't chain relocations. Only a fresh load surrounded by
 				// two matching checks can supply another checkout.
 				l.put(s.view, key, pkgs, listInventory{})
-				return pkgs, nil
+				return pkgs, nil, nil
 			}
 		}
 	}
@@ -124,16 +126,35 @@ func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []l
 	sharing.loads.Add(1)
 	sharing.loadedPackages.Add(int64(len(pkgs)))
 	if eligible && err == nil && ctx.Err() == nil && cleanModuleSources(cfg.Dir, scopes, pkgs) && key.covers(pkgs) {
-		// A scan after loading alone could bind old output to a newer
-		// tree. Both scans must match before offering the result.
-		if after, end, again, ok := l.verify(ctx, key.root, key.sdk, key.modcache); ok && key.inputs == after && fence == end && ctx.Err() == nil {
-			if again.external != inventory.external || !maps.Equal(again.files, inventory.files) {
-				inventory = listInventory{}
-			}
-			l.put(s.view, key, pkgs, inventory)
+		list := initialList{s.view, key, pkgs, inventory}
+		return pkgs, l.verifyHandoff(ctx, list, fence), nil
+	}
+	return pkgs, nil, err
+}
+
+// verifyHandoff overlaps the second source walk with building metadata and
+// reading files. Only a later consumer needs this check. Publish nothing
+// until both walks agree and the caller has joined the worker.
+func (l *initialLists) verifyHandoff(ctx context.Context, list initialList, fence [32]byte) func() {
+	key := list.key
+	var done sync.WaitGroup
+	var verified bool
+	done.Go(func() {
+		after, end, again, ok := l.verify(ctx, key.root, key.sdk, key.modcache)
+		if !ok || key.inputs != after || fence != end {
+			return
+		}
+		if again.external != list.inventory.external || !maps.Equal(again.files, list.inventory.files) {
+			list.inventory = listInventory{}
+		}
+		verified = true
+	})
+	return func() {
+		done.Wait()
+		if verified && ctx.Err() == nil {
+			l.put(list.owner, key, list.packages, list.inventory)
 		}
 	}
-	return pkgs, err
 }
 
 func (s *Snapshot) listKey(cfg *packages.Config, query []string, scopes []loadScope) (listKey, bool) {

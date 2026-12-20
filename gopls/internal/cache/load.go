@@ -135,7 +135,12 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	if err != nil {
 		return err
 	}
-	pkgs, err := s.loadPackages(cfg, query, scopes)
+	pkgs, finish, err := s.loadPackages(cfg, query, scopes)
+	if finish != nil {
+		// Join the trailing source check on every exit, before canceling
+		// the load context. Snapshot preparation only uses this load.
+		defer finish()
+	}
 
 	// If the context was canceled, return early. Otherwise, we might be
 	// type-checking an incomplete result. Check the context directly,
