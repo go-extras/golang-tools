@@ -156,6 +156,7 @@ func (s *server) diagnoseChangedViews(ctx context.Context, modID uint64, lastCha
 			defer release()
 			defer wg.Done()
 			delay := diagnosticsDelay(snapshot.Options().DiagnosticsDelay, cause)
+			s.primeEditedPackage(ctx, snapshot, uris, cause, delay)
 			s.diagnoseSnapshot(ctx, snapshot, uris, delay)
 			s.modificationMu.Lock()
 
@@ -263,10 +264,33 @@ func (s *server) diagnoseSnapshot(ctx context.Context, snapshot *cache.Snapshot,
 	s.updateDiagnostics(ctx, snapshot, diagnostics, true)
 }
 
-func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI) (diagMap, error) {
-	ctx, done := event.Start(ctx, "server.diagnoseChangedFiles", snapshot.Labels()...)
-	defer done()
+// primeEditedPackage lets completion use the checked overlay before a
+// full workspace pass starts competing with it. With a nonzero delay the
+// existing first phase already checks the changed package. The normal
+// pass always runs and publishes all diagnostics, including errors.
+func (s *server) primeEditedPackage(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI, cause ModificationSource, delay time.Duration) {
+	if cause != FromDidChange || delay != 0 || len(uris) != 1 || !cache.SharingEnabled() || !snapshot.IsOpen(uris[0]) {
+		return
+	}
+	// Count this work against the same limit as the full pass. In
+	// particular, canceled type checks may still be holding a snapshot.
+	run, err := s.diagnosticsGate.enter(ctx)
+	if err != nil {
+		return
+	}
+	defer run.finish()
+	fh, err := snapshot.ReadFile(ctx, uris[0])
+	if err != nil || fh == nil || snapshot.FileKind(fh) != file.Go {
+		return
+	}
+	edited, _ := changedPackages(ctx, snapshot, uris)
+	for id := range edited {
+		_, _ = snapshot.TypeCheck(ctx, id)
+	}
+}
 
+// changedPackages selects the narrowest workspace package of each open file.
+func changedPackages(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI) (map[metadata.PackageID]*metadata.Package, error) {
 	toDiagnose := make(map[metadata.PackageID]*metadata.Package)
 	for _, uri := range uris {
 		// If the file is not open, don't diagnose its package.
@@ -312,6 +336,17 @@ func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []
 		if snapshot.IsWorkspacePackage(meta.ID) {
 			toDiagnose[meta.ID] = meta
 		}
+	}
+	return toDiagnose, nil
+}
+
+func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI) (diagMap, error) {
+	ctx, done := event.Start(ctx, "server.diagnoseChangedFiles", snapshot.Labels()...)
+	defer done()
+
+	toDiagnose, err := changedPackages(ctx, snapshot, uris)
+	if err != nil {
+		return nil, err
 	}
 	diags, err := snapshot.PackageDiagnostics(ctx, moremaps.KeySlice(toDiagnose)...)
 	if err != nil {
