@@ -286,6 +286,16 @@ func claimSharedCheck(ctx context.Context, key file.Hash) (*sharedCore, func(), 
 	}
 }
 
+// mayHaveLineDirective conservatively follows go/scanner's placement rule.
+// A //line directive starts a physical line. A /*line directive may start
+// anywhere. Keep ambiguous matches (including ones in raw strings) local.
+func mayHaveLineDirective(src []byte) bool {
+	src = bytes.TrimPrefix(src, []byte("\ufeff"))
+	return bytes.HasPrefix(src, []byte("//line ")) ||
+		bytes.Contains(src, []byte("\n//line ")) ||
+		bytes.Contains(src, []byte("/*line "))
+}
+
 // sharedLocalPackageKey hashes inputs with the files under root named by
 // their relative paths. It reports false, and returns the ordinary key, if
 // the package cannot be relocated: when it has files outside root, cgo or
@@ -325,7 +335,7 @@ func sharedLocalPackageKey(inputs *typeCheckInputs, root protocol.DocumentURI) (
 		// Relative //line paths depend on the directory that parsed them.
 		// Rebinding just the physical token file cannot recover their origin.
 		src, err := fh.Content()
-		if err != nil || bytes.Contains(src, []byte("//line ")) || bytes.Contains(src, []byte("/*line ")) {
+		if err != nil || mayHaveLineDirective(src) {
 			return localPackageKey(inputs), false
 		}
 		fmt.Fprintf(hasher, "%s %s\n", strings.TrimPrefix(string(fh.URI()), prefix), fh.Identity().Hash)

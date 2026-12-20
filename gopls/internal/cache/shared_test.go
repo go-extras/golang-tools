@@ -741,14 +741,45 @@ func TestFailedImportStaysInItsBatch(t *testing.T) {
 func TestSharedKeyKeepsLineDirectivesLocal(t *testing.T) {
 	root := protocol.URIFromPath(t.TempDir())
 	uri := protocol.URIFromPath(filepath.Join(root.Path(), "generated.go"))
-	for _, directive := range []string{"//line schema.proto:10", "/*line schema.proto:10*/"} {
-		input := makeFakeFileHandle(uri, []byte("package sample\n"+directive+"\nvar Value int\n"))
+	for _, src := range []string{
+		"//line schema.proto:10\npackage sample\n",
+		"\ufeff//line schema.proto:10\npackage sample\n",
+		"package sample\n//line schema.proto:10\nvar Value int\n",
+		"package sample\r\n//line schema.proto:10\r\nvar Value int\r\n",
+		"package sample\n/*line schema.proto:10*/\nvar Value int\n",
+		"package sample\nvar /*line schema.proto:10*/ Value int\n",
+		"package sample\nconst example = `raw\n//line schema.proto:10\n`\n",
+	} {
+		input := makeFakeFileHandle(uri, []byte(src))
 		files := []file.Handle{input}
 		inputs := &typeCheckInputs{id: "sample", pkgPath: "sample", name: "sample",
 			sizes: types.SizesFor("gc", "amd64"), goFiles: files, compiledGoFiles: files}
 		if key, ok := sharedLocalPackageKey(inputs, root); ok || key != localPackageKey(inputs) {
-			t.Errorf("shared %q across worktrees", directive)
+			t.Errorf("shared %q across worktrees", src)
 		}
+	}
+}
+
+func TestSharedPackageMentionsLineDirective(t *testing.T) {
+	const src = "package p\n" +
+		"// Emit a //line directive for each input.\n" +
+		"const prefix = \"//line schema.proto:10\" //line ignored.go:1\n" +
+		"\t//line indented.go:5\n" +
+		"var _ int = prefix\n"
+	pkg, origin, sibling := sharedPublicationFixture(t, src)
+	if origin.key == sibling.key || origin.sharedKey != sibling.sharedKey {
+		t.Fatal("only the shared keys should match across checkouts")
+	}
+	bound, err := new(typeCheckBatch).bindSharedPackage(t.Context(), pkg.pkg.shared, sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bound.Syntax()[0] != pkg.Syntax()[0] {
+		t.Error("binding a sibling replaced the original syntax tree")
+	}
+	want := sibling.mp.CompiledGoFiles[0]
+	if got := bound.pkg.diagnostics; len(got) != 1 || got[0].URI != want || got[0].Range.Start.Line != 4 {
+		t.Errorf("diagnostics = %v, want one type error in %s on line 5", got, want)
 	}
 }
 
