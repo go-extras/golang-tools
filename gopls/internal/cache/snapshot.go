@@ -1236,10 +1236,10 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 					continue
 				}
 				files[i] = fh
-				// Build file-local declaration tables while fetching the first
-				// clean list. Coalesce identical files across sessions. A failed
-				// lookup leaves the usual lazy search path responsible for it.
-				if pc := s.view.parseCache; warmSymbols && pc != nil && pc.symbols != nil {
+				// Warm the module's declarations during the first clean load.
+				// Keep every dependency in the file map, but let a search that
+				// needs its symbols reuse any completed type-check parse.
+				if pc := s.view.parseCache; warmSymbols && s.view.root.Encloses(uri) && pc != nil && pc.symbols != nil {
 					if disk, ok := fh.(*diskFile); ok && disk.err == nil && strings.HasSuffix(string(uri), ".go") {
 						_, _ = pc.symbols.lookup(ctx, pc, disk)
 					}

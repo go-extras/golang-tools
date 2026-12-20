@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"golang.org/x/tools/gopls/internal/cache/symbols"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/internal/testenv"
@@ -84,6 +85,7 @@ func TestInitialListHandoff(t *testing.T) {
 	}
 	fence.Add(1) // No input changed since publication.
 	consumer := open(false)
+	checkDeferredSymbols(t, c, donor, consumer)
 	packages, err := consumer.Symbols(ctx, "example.com/m")
 	if err != nil || len(packages) != 1 || len(packages[0].Symbols) != 1 ||
 		len(packages[0].Symbols[0]) != 1 || &packages[0].Symbols[0][0] != &table.data[0] {
@@ -112,6 +114,49 @@ func TestInitialListHandoff(t *testing.T) {
 	opts = opts.Clone()
 	opts.Env["GOMAXPROCS"] = "2"
 	open(true)
+}
+
+// Both snapshots need complete file maps for watches even when no
+// request has asked for a dependency's symbols.
+func checkDeferredSymbols(t *testing.T, c *Cache, first, second *Snapshot) {
+	t.Helper()
+	for _, s := range []*Snapshot{first, second} {
+		dep := s.MetadataGraph().Packages["embed"]
+		if dep == nil || len(dep.CompiledGoFiles) == 0 {
+			t.Fatal("missing source for embed")
+		}
+		for _, uri := range dep.CompiledGoFiles {
+			s.mu.Lock()
+			fh, ok := s.files.get(uri)
+			s.mu.Unlock()
+			if !ok || fh == nil {
+				t.Fatalf("%v missing from the initial file map", uri)
+			}
+			if _, ok := c.symbols.recent.Get(fh.Identity().Hash); ok {
+				t.Fatalf("%v was indexed before a symbol query", uri)
+			}
+		}
+	}
+
+	lookup := func(s *Snapshot) *symbols.Symbol {
+		t.Helper()
+		pkgs, err := s.Symbols(t.Context(), "embed")
+		if err != nil || len(pkgs) != 1 {
+			t.Fatalf("Symbols(embed) returned %d packages, error %v", len(pkgs), err)
+		}
+		for _, table := range pkgs[0].Symbols {
+			for i := range table {
+				if table[i].Name == "FS" {
+					return &table[i]
+				}
+			}
+		}
+		t.Fatal("missing embed.FS")
+		return nil
+	}
+	if lookup(first) != lookup(second) {
+		t.Error("another view rebuilt the external declaration table")
+	}
 }
 
 func TestInitialListCoverage(t *testing.T) {
