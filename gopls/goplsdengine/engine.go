@@ -22,6 +22,15 @@ import (
 	"golang.org/x/tools/internal/modindex"
 )
 
+// UseExecutableHash lets a host that has already verified its own executable
+// supply the SHA-256 of those exact bytes before serving any sessions.
+// The digest is process-wide. The call returns false for a zero digest,
+// an earlier read error or a different identity already in use.
+// Without a digest the file cache reads the executable itself.
+func UseExecutableHash(sum [32]byte) bool {
+	return filecache.UseExecutableHash(sum)
+}
+
 // SetGoCommandStarter configures how the embedded engine starts Go SDK
 // commands. A nil hook restores os/exec for subsequent commands.
 func SetGoCommandStarter(start func(*exec.Cmd) (func() error, error)) {
