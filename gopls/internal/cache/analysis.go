@@ -748,7 +748,7 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 		summaries[root.stableName] = root.summary
 	}
 	if an.transientParses != nil {
-		an.transientParses.releaseDependencyFiles(pkg.pkg.CompiledGoFiles())
+		an.transientParses.releaseDiskFiles(pkg.pkg.CompiledGoFiles())
 	}
 
 	return &analyzeSummary{
