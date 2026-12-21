@@ -21,10 +21,12 @@ import (
 
 func TestPrimeEditedPackage(t *testing.T) {
 	testenv.NeedsTool(t, "go")
+	if runWithPrivateCache(t) {
+		return
+	}
 	defer cache.SetSharing(cache.SharingEnabled())
 	cache.SetSharing(true)
 	t.Setenv("GOPACKAGESDRIVER", "off")
-	t.Setenv("GOPLSCACHE", t.TempDir())
 	t.Setenv("GOWORK", "off")
 
 	ctx := t.Context()

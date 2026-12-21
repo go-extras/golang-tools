@@ -31,10 +31,12 @@ func TestKeeperDiagnostics(t *testing.T) {
 
 func testKeeperDiagnostics(t *testing.T, cgo string) {
 	testenv.NeedsTool(t, "go")
+	if runWithPrivateCache(t) {
+		return
+	}
 	defer cache.SetSharing(cache.SharingEnabled())
 	cache.SetSharing(true)
 	t.Setenv("GOPACKAGESDRIVER", "off")
-	t.Setenv("GOPLSCACHE", t.TempDir())
 	t.Setenv("GOWORK", "off")
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
