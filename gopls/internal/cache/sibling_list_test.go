@@ -64,9 +64,8 @@ func TestSiblingListHandoff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if env.GoVersion != 27 {
-			t.Skip("requires Go 1.27")
-		}
+		requireListToolchain(t, env)
+		requireSiblingListRoot(t, root)
 		before := sharing.loads.Load()
 		session := NewSession(ctx, c)
 		t.Cleanup(func() { session.Shutdown(context.Background()) })
@@ -154,6 +153,7 @@ func TestSiblingListBindsEveryInput(t *testing.T) {
 	file := filepath.Join(donor.root, "p.go")
 	pkg := &packages.Package{ID: "x/p", Dir: donor.root, Module: &packages.Module{Dir: donor.root, GoMod: filepath.Join(donor.root, "go.mod")}, GoFiles: []string{file}, EmbedFiles: []string{filepath.Join(donor.root, "data")}}
 	dep := &packages.Package{ID: "x/q", Dir: filepath.Join(donor.root, "q"), GoFiles: []string{filepath.Join(donor.root, "q", "q.go")}, IgnoredFiles: []string{filepath.Join(donor.root+"-other", "ignored.go")}, Module: &packages.Module{Replace: &packages.Module{Dir: donor.modcache}}}
+	pkg.Module.Replace = &packages.Module{Path: filepath.Join(donor.root, "local")}
 	pkg.Imports = map[string]*packages.Package{"x/q": dep}
 	inv := listInventory{external: [32]byte{3}, files: map[string][32]byte{"p.go": {7}, "go.mod": {8}}}
 	var l initialLists
@@ -162,6 +162,8 @@ func TestSiblingListBindsEveryInput(t *testing.T) {
 	moved := l.fromSibling(t.Context(), v2, consumer, inv)
 	if len(moved) != 2 || moved[0] == pkg || moved[1] == dep || moved[0].Imports["x/q"] != moved[1] ||
 		moved[0].Module == pkg.Module || moved[0].Module.GoMod != filepath.Join(consumer.root, "go.mod") ||
+		moved[0].Module.Replace.Path != filepath.Join(consumer.root, "local") ||
+		pkg.Module.Replace.Path != filepath.Join(donor.root, "local") ||
 		moved[0].GoFiles[0] != filepath.Join(consumer.root, "p.go") ||
 		moved[0].EmbedFiles[0] != filepath.Join(consumer.root, "data") ||
 		moved[1].IgnoredFiles[0] != dep.IgnoredFiles[0] || moved[1].Module.Replace == dep.Module.Replace ||

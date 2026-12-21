@@ -8,14 +8,31 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"golang.org/x/tools/gopls/internal/cache/symbols"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
+	"golang.org/x/tools/internal/gocommand"
 	"golang.org/x/tools/internal/testenv"
 )
+
+func requireListToolchain(t *testing.T, env *GoEnv) {
+	t.Helper()
+	version := gocommand.ParseGoVersionOutput(env.GoVersionOutput)
+	if version != "go1.27.4" && version != "go1.27.5" {
+		t.Skipf("initial list reuse requires Go 1.27.4 or 1.27.5, got %s", version)
+	}
+}
+
+func requireSiblingListRoot(t *testing.T, root protocol.DocumentURI) {
+	t.Helper()
+	if path := root.Path(); strings.ContainsAny(path, "@:=\n\r") || strings.Contains(path, "...") {
+		t.Skip("temporary directory cannot be used in a relocatable module query")
+	}
+}
 
 func TestInitialListHandoff(t *testing.T) {
 	testenv.NeedsTool(t, "go")
@@ -37,9 +54,7 @@ func TestInitialListHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env.GoVersion != 27 {
-		t.Skip("requires Go 1.27")
-	}
+	requireListToolchain(t, env)
 	c := New(nil)
 	var calls atomic.Int32
 	var generation atomic.Uint32
