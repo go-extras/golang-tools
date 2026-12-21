@@ -64,9 +64,8 @@ func TestSiblingListHandoff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if env.GoVersion != 27 {
-			t.Skip("requires Go 1.27")
-		}
+		requireListToolchain(t, env)
+		requireSiblingListRoot(t, root)
 		before := sharing.loads.Load()
 		session := NewSession(ctx, c)
 		t.Cleanup(func() { session.Shutdown(context.Background()) })
