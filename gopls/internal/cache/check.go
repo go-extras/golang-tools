@@ -549,6 +549,12 @@ func (b *typeCheckBatch) getPackage(ctx context.Context, ph *packageHandle) (*Pa
 		}
 		if share {
 			registerSharedCore(ph.sharedKey, p.pkg, ph.shareRoot, b.complete)
+			// The core owns this syntax. For closed packages, let it
+			// expire with the core instead of keeping it alive through
+			// the session's parse cache as well.
+			if !ph.isOpen {
+				b.parseCache.releaseDiskFiles(p.pkg.compiledGoFiles)
+			}
 		}
 
 		// Update caches.

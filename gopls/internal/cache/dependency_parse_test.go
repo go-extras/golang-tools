@@ -85,7 +85,7 @@ func TestDependencyParseOwnership(t *testing.T) {
 	if parse(peer, disk, parsego.Full) != old {
 		t.Fatal("expected a shared disk parse")
 	}
-	c.releaseDependencyFiles([]*parsego.File{old, old})
+	c.releaseDiskFiles([]*parsego.File{old, old})
 	if parse(peer, disk, parsego.Full) != old || parse(c, disk, parsego.Header) != header {
 		t.Fatal("eviction crossed sessions or parse modes")
 	}
@@ -93,15 +93,71 @@ func TestDependencyParseOwnership(t *testing.T) {
 	changed := []byte("package p; const X = 2")
 	newer := &diskFile{uri: uri, content: changed, hash: file.HashOf(changed)}
 	current := parse(c, newer, parsego.Full)
-	c.releaseDependencyFiles([]*parsego.File{old})
+	c.releaseDiskFiles([]*parsego.File{old})
 	if parse(c, newer, parsego.Full) != current {
 		t.Fatal("an earlier analysis evicted a newer parse")
 	}
 
 	edit := &overlay{uri: uri, content: src, hash: file.HashOf(src)}
 	buffer := parse(c, edit, parsego.Full)
-	c.releaseDependencyFiles([]*parsego.File{old, current, buffer})
+	c.releaseDiskFiles([]*parsego.File{old, current, buffer})
 	if parse(c, edit, parsego.Full) != buffer {
 		t.Fatal("evicted an editor overlay")
+	}
+}
+
+// A closed package already has a reusable core. Its disk parse should
+// not keep the syntax alive after the core itself is evicted.
+func TestClosedSharedPackageReleasesDiskParse(t *testing.T) {
+	skipIfNoParseCache(t)
+	defer SetSharing(SharingEnabled())
+	for _, tc := range []struct {
+		name                               string
+		enabled, shareable, open, retained bool
+	}{
+		{"closed", true, true, false, false},
+		{"open", true, true, true, true},
+		{"private", true, false, false, true},
+		{"standalone", false, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetSharing(tc.enabled)
+			var store memoize.Store
+			c := newParseCache(time.Hour)
+			c.disk = &store
+			t.Cleanup(c.stop)
+			id := PackageID("example.test/syntax-" + rand.Text())
+			src := []byte("package p; const X = 1")
+			check := func() (*Package, diskParseKey) {
+				t.Helper()
+				root := protocol.URIFromPath(t.TempDir())
+				uri := protocol.URIFromPath(filepath.Join(root.Path(), "p.go"))
+				disk := &diskFile{uri: uri, content: src, hash: file.HashOf(src)}
+				ph := sharedTestHandle(t, root, uri, id, "p", src, nil)
+				ph.localInputs.goFiles[0], ph.localInputs.compiledGoFiles[0] = disk, disk
+				ph.isOpen, ph.shareable = tc.open, tc.shareable
+				batch := newTypeCheckBatch(c, false)
+				batch.addHandles(map[PackageID]*packageHandle{id: ph})
+				pkg, err := batch.getPackage(t.Context(), ph)
+				if err != nil {
+					t.Fatal(err)
+				}
+				obj := pkg.Types().Scope().Lookup("X")
+				if obj == nil || pkg.FileSet().Position(obj.Pos()).Filename != uri.Path() || pkg.CompiledGoFiles()[0].URI != uri {
+					t.Fatalf("wrong syntax or type position in %s", uri)
+				}
+				return pkg, diskParseKey{parseKey{uri: uri, mode: parsego.Full}, disk.hash}
+			}
+			first, key := check()
+			if got := store.Cached(key) != nil; got != tc.retained {
+				t.Errorf("retained disk parse = %t, want %t", got, tc.retained)
+			}
+			if !tc.retained {
+				second, _ := check()
+				if first.Types() != second.Types() {
+					t.Fatal("sibling did not reuse the checked package")
+				}
+			}
+		})
 	}
 }

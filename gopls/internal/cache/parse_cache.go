@@ -298,10 +298,10 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
 	return promises, firstReadError
 }
 
-// releaseDependencyFiles evicts only this session's full disk parses of
-// the analyzed files. Other sessions keep their own references. A newer
-// parse of the same URI, an overlay or a parse in another mode must survive.
-func (c *parseCache) releaseDependencyFiles(files []*parsego.File) {
+// releaseDiskFiles drops this session's references to the given full
+// disk parses. Other sessions and checked packages keep their references.
+// Leave overlays, newer parses and other parse modes alone.
+func (c *parseCache) releaseDiskFiles(files []*parsego.File) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, f := range files {
