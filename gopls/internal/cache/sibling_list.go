@@ -32,10 +32,7 @@ func (c *Cache) SetModuleVerifier(verify func(context.Context, string, string, s
 		return
 	}
 	c.initialLists.read = read
-	c.initialLists.verify = func(ctx context.Context, root, sdk, mod string) ([32]byte, [32]byte, listInventory, bool) {
-		inputs, fence, external, files, ok := verify(ctx, root, sdk, mod)
-		return inputs, fence, listInventory{external, files}, ok
-	}
+	c.initialLists.verify = inventoryVerifier(verify)
 }
 
 // Two disjoint module directories must agree on every driver input
@@ -176,6 +173,8 @@ func relocateList(pkgs []*packages.Package, from, to string) []*packages.Package
 			return nil
 		}
 		clone := *m
+		// Local workspace replacements can have an absolute path.
+		clone.Path = path(m.Path)
 		clone.Dir = path(m.Dir)
 		clone.GoMod = path(m.GoMod)
 		clone.Replace = module(m.Replace)

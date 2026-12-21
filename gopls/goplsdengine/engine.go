@@ -123,6 +123,15 @@ func (e *Engine) SetModuleVerifier(verify func(context.Context, string, string, 
 	e.cache.SetModuleVerifier(verify, read)
 }
 
+// SetWorkspaceVerifier enables initial list handoffs for vendored go.work
+// workspaces. Install it before opening sessions. The function has the
+// SetModuleVerifier contract and must also prove that the workspace,
+// every local replacement and all participating modules are contained
+// in the checkout. The paths in the inventory are relative to its root.
+func (e *Engine) SetWorkspaceVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool)) {
+	e.cache.SetWorkspaceVerifier(verify)
+}
+
 // ServeLSP serves one LSP session over conn. It returns when the
 // connection ends or ctx is done.
 func (e *Engine) ServeLSP(ctx context.Context, conn net.Conn) error {
