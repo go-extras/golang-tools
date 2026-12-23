@@ -371,7 +371,10 @@ func addToolByName(mcpServer *mcp.Server, h handler, name string) {
 			Description: `Follows calls between Go functions: callers, callees, or the path between two functions.
 
 To find how one function reaches another, set "from": {"symbol": "lib.Engine.Process",
-"from": "main.main"} returns the most direct call path and up to two others in one request.
+"from": "main.main"} returns the most direct call path and up to two others in one request,
+with the source line of each call and the conditions around it. For other paths, "through"
+and "avoid" list functions, types or packages that a path must or must not contain:
+"through": ["lib.Queue.handle"], "avoid": ["replay"].
 
 To see who calls a function, pass {"symbol": "lib.T.Method"}. For the functions that
 it calls, add "direction": "callees". The answer is a tree with the position of each call.
@@ -379,8 +382,10 @@ it calls, add "direction": "callees". The answer is a tree with the position of 
 A symbol is qualified with its package name or import path. With "file" it can also be
 a name that is visible in that file, such as "Foo" or "T.Method".
 
-Functions that are passed as values, such as handlers, are followed and marked, and so
-are calls through interfaces. Test files are left out unless "include_tests" is set.
+Functions that are passed as values, such as handlers, are followed to the place that calls
+them, and a call of a function value lists the functions that the program passes for it.
+Calls through interfaces are followed and marked. Test files are left out unless
+"include_tests" is set.
 Large answers are cut and say so.
 `,
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},

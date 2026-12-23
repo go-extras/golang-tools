@@ -187,19 +187,29 @@ func caller43() { target() }
 -- @path --
 Call paths from main.main to (*engine.Engine).Process, declared at engine/engine.go:38.
 Positions are those of the calls, relative to $WORKDIR
+Below a call are its source line and the conditions around it.
 
 Most direct path, 2 steps:
 main.main, declared at main.go:8
   main.go:11 calls main.replay
+      replay()
   main.go:14 calls (*engine.Engine).Process
+      func replay() { new(engine.Engine).Process("replay") }
 
 Another path, 5 steps:
 main.main, declared at main.go:8
   main.go:9 calls main.newCommand
-  main.go:17 passes main.run as a value
+      cmd := newCommand()
+  main.go:17 passes main.run to the field cli.Command.RunE
+      return &cli.Command{RunE: run}
+      cli/cli.go:7 (*cli.Command).Execute calls it
   main.go:22 calls (*engine.Manager).Start
-  engine/engine.go:19 passes (*engine.Manager).handle as a value
+      return m.Start()
+  engine/engine.go:19 passes (*engine.Manager).handle to engine.Processor.Start
+      return m.processor.Start(m.handle)
+      engine/engine.go:32 (*engine.queue).Start calls it
   engine/engine.go:24 calls (*engine.Engine).Process [in a goroutine], also engine/engine.go:26 [defer]
+      m.engine.Process(packet)
 
 Direct calls are preferred to calls through interfaces.
 
@@ -208,11 +218,11 @@ References in test files left out: 1. Set include_tests to follow them.
 Callers of (*engine.Engine).Process, declared at engine/engine.go:38, depth 3.
 Positions are those of the calls, relative to $WORKDIR
 
-- (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
-  - (*engine.Manager).Start engine/engine.go:19 [passed as a value]
-    - main.run main.go:22
-- main.replay main.go:14
-  - main.main main.go:11 [called by the runtime]
+- (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]: m.engine.Process(packet)
+  - (*engine.Manager).Start engine/engine.go:19 [passed to engine.Processor.Start]: return m.processor.Start(m.handle)
+    - main.run main.go:22: return m.Start()
+- main.replay main.go:14: func replay() { new(engine.Engine).Process("replay") }
+  - main.main main.go:11 [called by the runtime]: replay()
 
 References in test files left out: 1. Set include_tests to follow them.
 -- @callees --
@@ -221,9 +231,10 @@ Positions are those of the calls, relative to $WORKDIR
 
 - engine.Processor.Start engine/engine.go:19 [interface call]
   - (*engine.queue).Start engine/engine.go:31 [implementation]
-    - handler engine/engine.go:32 [function value, target unknown]
+    - handler engine/engine.go:32 [function value]
+      - (*engine.Manager).handle engine/engine.go:19 [possible function]
     - outside the workspace: strings.ToUpper
-- (*engine.Manager).handle engine/engine.go:19 [passed as a value]
+- (*engine.Manager).handle engine/engine.go:19 [passed to engine.Processor.Start]
   - (*engine.Engine).Process engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
     - engine.even engine/engine.go:39
       - engine.odd engine/engine.go:42
@@ -234,25 +245,25 @@ A call through an interface can run any implementation:
 Callers of (*engine.Engine).Process, declared at engine/engine.go:38, depth 1.
 Positions are those of the calls, relative to $WORKDIR
 
-- (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
-- engine.TestProcess engine/engine_test.go:6
-- main.replay main.go:14
+- (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]: m.engine.Process(packet)
+- engine.TestProcess engine/engine_test.go:6: new(Engine).Process("test")
+- main.replay main.go:14: func replay() { new(engine.Engine).Process("replay") }
 -- @cycle --
 Callers of engine.even, declared at engine/engine.go:42, depth 2.
 Positions are those of the calls, relative to $WORKDIR
 
-- (*engine.Engine).Process engine/engine.go:39
-  - (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
-  - main.replay main.go:14
-- engine.odd engine/engine.go:44
-  - engine.even engine/engine.go:42 [recursive]
+- (*engine.Engine).Process engine/engine.go:39: even(len(packet))
+  - (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]: m.engine.Process(packet)
+  - main.replay main.go:14: func replay() { new(engine.Engine).Process("replay") }
+- engine.odd engine/engine.go:44: func odd(n int) bool { return n != 0 && even(n-1) }
+  - engine.even engine/engine.go:42 [recursive]: func even(n int) bool { return n == 0 || odd(n-1) }
 
 References in test files left out: 1. Set include_tests to follow them.
 -- @variable --
 Callers of engine.setup, declared at engine/engine.go:48, depth 2.
 Positions are those of the calls, relative to $WORKDIR
 
-- engine.ready engine/engine.go:46 [package variable]
+- engine.ready engine/engine.go:46 [package variable]: var ready = setup()
   - engine.Ready engine/engine.go:50 [uses the variable]
 -- @outside --
 Callers of web.page.ServeHTTP, declared at web/web.go:7, depth 2.
@@ -281,24 +292,34 @@ main.main is called by the runtime.
 -- @testfunc --
 Call paths from engine.TestProcess to engine.odd, declared at engine/engine.go:44.
 Positions are those of the calls, relative to $WORKDIR
+Below a call are its source line and the conditions around it.
 
 Most direct path, 3 steps:
 engine.TestProcess, declared at engine/engine_test.go:5
   engine/engine_test.go:6 calls (*engine.Engine).Process
+      new(Engine).Process("test")
   engine/engine.go:39 calls engine.even
+      even(len(packet))
   engine/engine.go:42 calls engine.odd
+      func even(n int) bool { return n == 0 || odd(n-1) }
 
 Direct calls are preferred to calls through interfaces.
 -- @iface --
 Call paths from main.main to (*engine.queue).Start, declared at engine/engine.go:31.
 Positions are those of the calls, relative to $WORKDIR
+Below a call are its source line and the conditions around it.
 
 Most direct path, 4 steps:
 main.main, declared at main.go:8
   main.go:9 calls main.newCommand
-  main.go:17 passes main.run as a value
+      cmd := newCommand()
+  main.go:17 passes main.run to the field cli.Command.RunE
+      return &cli.Command{RunE: run}
+      cli/cli.go:7 (*cli.Command).Execute calls it
   main.go:22 calls (*engine.Manager).Start
+      return m.Start()
   engine/engine.go:19 calls (*engine.queue).Start [through interface engine.Processor.Start]
+      return m.processor.Start(m.handle)
 
 Direct calls are preferred to calls through interfaces.
 
