@@ -27,6 +27,10 @@ The goal of the read workflow is to understand the codebase.
 4. **Understand a package's public API**: When you need to understand what a package provides to external code (i.e., its public API), use `go_package_api`. This is especially useful for understanding third-party dependencies or other packages in the same monorepo.
    EXAMPLE: to see the API of the `storage` package: `go_package_api({"packagePaths":["example.com/internal/storage"]})`
 
+5. **Follow calls**: To learn how the program reaches a function, or what a function calls, use `go_call_hierarchy` instead of reading files one by one. It takes names, not positions, and finds the path between two functions in one request.
+   EXAMPLE: to find the path from `main` to a method: `go_call_hierarchy({"from":"main.main","symbol":"storage.Engine.Process"})`
+   EXAMPLE: to see the callers of a method: `go_call_hierarchy({"symbol":"storage.Engine.Process"})`
+
 ### Editing workflow
 
 The editing workflow is iterative. You should cycle through these steps until the task is complete.

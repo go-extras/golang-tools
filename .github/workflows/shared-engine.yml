@@ -41,6 +41,10 @@ jobs:
           test "$(go list -mod=readonly -m -f '{{.Dir}}' golang.org/x/tools)" = "$GITHUB_WORKSPACE"
           go mod verify
       - name: Vet the shared engine
-        run: go vet -mod=readonly ./internal/cache ./internal/server ./goplsdengine
+        run: go vet -mod=readonly ./internal/cache ./internal/server ./internal/mcp ./goplsdengine
       - name: Run cache, server and engine tests with the race detector
         run: go test -mod=readonly -race -count=1 -p 2 ./internal/cache ./internal/server ./goplsdengine
+      - name: Run the MCP tools
+        run: |
+          go test -mod=readonly -race -count=1 ./internal/mcp
+          go test -mod=readonly -count=1 -run 'Test/(mcptools|callhierarchy|references|implementation)' ./internal/test/marker

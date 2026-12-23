@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"regexp"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/tools/gopls/internal/cache"
@@ -61,7 +62,7 @@ func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallTool
 func symbolLocation(ctx context.Context, snapshot *cache.Snapshot, uri protocol.DocumentURI, symbol string) (protocol.Location, error) {
 	// Parse and extract names before type checking, to fail fast in the case of
 	// invalid inputs.
-	e, err := parser.ParseExpr(symbol)
+	e, err := parser.ParseExpr(plainReceiver(symbol))
 	if err != nil {
 		return protocol.Location{}, fmt.Errorf("\"symbol\" failed to parse: %v", err)
 	}
@@ -163,4 +164,12 @@ func resolveSymbol(path []string, pkg *cache.Package, pgf *parsego.File) (types.
 		return target, nil
 	}
 	panic("unreachable")
+}
+
+var receiverPattern = regexp.MustCompile(`\(\*?([\pL\pN_./-]+)\)\.`)
+
+// plainReceiver turns the method names that tools print, such as (*T).Method,
+// into the form that they accept, T.Method.
+func plainReceiver(symbol string) string {
+	return receiverPattern.ReplaceAllString(symbol, "$1.")
 }
