@@ -34,6 +34,7 @@ const briefKey = "go-extras.github.io/gopls/brief"
 const (
 	briefSearchLimit   = 100 // of the search itself
 	briefMaxSymbols    = 40
+	briefMaxRough      = 10  // symbols that do not contain the query
 	briefMaxReferences = 100 // with the text of the line
 	briefMaxLine       = 120 // bytes
 )
@@ -98,10 +99,16 @@ func (h *handler) briefSearch(ctx context.Context, params searchParams) (*mcp.Ca
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to execute symbol query: %v", err)
 	}
-	if len(symbols) == 0 && opts.SkipTests {
+	if opts.SkipTests && len(containing(params.Query, symbols)) == 0 {
 		opts.SkipTests = false
-		if symbols, err = golang.WorkspaceSymbols(ctx, snapshots, params.Query, opts); err != nil {
+		all, err := golang.WorkspaceSymbols(ctx, snapshots, params.Query, opts)
+		if err != nil {
 			return nil, nil, fmt.Errorf("failed to execute symbol query: %v", err)
+		}
+		if len(symbols) == 0 || len(containing(params.Query, all)) != 0 {
+			symbols = all
+		} else {
+			opts.SkipTests = true
 		}
 	}
 	if len(symbols) == 0 {
@@ -114,28 +121,42 @@ func (h *handler) briefSearch(ctx context.Context, params searchParams) (*mcp.Ca
 	return textResult(text), nil, nil
 }
 
-// briefSymbols lists the result of a search. Symbols that contain only the
-// letters of the query, with gaps, are left out if there are better ones.
-func briefSymbols(root, query string, symbols []protocol.SymbolInformation) string {
+// containing returns the symbols that contain each word of a query. The others
+// contain only its letters, with gaps.
+func containing(query string, symbols []protocol.SymbolInformation) []protocol.SymbolInformation {
 	var words []string
 	for word := range strings.FieldsSeq(strings.ToLower(query)) {
 		if word = strings.TrimSuffix(strings.TrimLeft(word, "'^"), "$"); word != "" {
 			words = append(words, word)
 		}
 	}
-	good := slices.DeleteFunc(slices.Clone(symbols), func(symbol protocol.SymbolInformation) bool {
+	return slices.DeleteFunc(slices.Clone(symbols), func(symbol protocol.SymbolInformation) bool {
 		name := strings.ToLower(symbol.Name)
 		return slices.ContainsFunc(words, func(word string) bool { return !strings.Contains(name, word) })
 	})
-	rough := len(symbols) - len(good)
+}
+
+// briefSymbols lists the result of a search. Rough matches are left out if
+// there are better ones. Without better ones, a few of them can still show a
+// misspelled name, first of all one in the project itself.
+func briefSymbols(root, query string, symbols []protocol.SymbolInformation) string {
+	good := containing(query, symbols)
 
 	var b strings.Builder
 	if len(good) == 0 {
-		good, rough = symbols, 0
+		good = slices.DeleteFunc(slices.Clone(symbols), func(symbol protocol.SymbolInformation) bool {
+			rel, err := filepath.Rel(root, symbol.Location.URI.Path())
+			return err != nil || !filepath.IsLocal(rel)
+		})
+		if len(good) == 0 {
+			good = symbols
+		}
+		good = good[:min(len(good), briefMaxRough)]
 		b.WriteString("No symbol contains the query. These match it roughly, the best first.")
 	} else {
 		b.WriteString("Symbols that contain the query, the best first.")
 	}
+	rough := len(symbols) - len(good)
 	fmt.Fprintf(&b, " Paths are relative to %s\n", filepath.ToSlash(root))
 	shown := good[:min(len(good), briefMaxSymbols)]
 	for _, symbol := range shown {

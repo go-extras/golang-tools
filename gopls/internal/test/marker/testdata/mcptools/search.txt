@@ -18,6 +18,7 @@ go 1.21
 //@mcptool("go_search", `{"query": "only", "include_tests": true}`, output=testsBrief, brief=true)
 //@mcptool("go_search", `{"query": "inATest"}`, output=queryBrief, brief=true)
 //@mcptool("go_search", `{"query": "absent"}`, output=absentBrief, brief=true)
+//@mcptool("go_search", `{"query": "xyz"}`, output=xyzBrief, brief=true)
 
 -- main.go --
 package main
@@ -61,10 +62,17 @@ package b
 
 func only() {}
 
+-- c/rough.go --
+package c
+
+func xAndYThenZ() {}
+
 -- b/only_test.go --
 package b
 
 func onlyInATest() {}
+
+func helperXyz() {}
 
 -- @foo --
 Top symbol matches:
@@ -102,5 +110,9 @@ Symbols that contain the query, the best first. Paths are relative to $WORKDIR
 	Bar (constant) a/a.go:5
 Left out: 2 that match only roughly.
 Left out: _test.go files. Set include_tests to search them.
+-- @xyzBrief --
+Symbols that contain the query, the best first. Paths are relative to $WORKDIR
+	helperXyz (function) b/only_test.go:5
+Left out: 1 that match only roughly.
 -- @absentBrief --
 No symbols found.
