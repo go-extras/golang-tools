@@ -63,7 +63,7 @@ type callHierarchyParams struct {
 	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"also follow calls in _test.go files"`
 
 	Through []string `json:"through,omitempty" jsonschema:"with from: only paths through these functions, types or packages, such as lib.T.Method, lib.T or lib"`
-	Avoid   []string `json:"avoid,omitempty" jsonschema:"with from: no paths through these functions, types or packages"`
+	Avoid   []string `json:"avoid,omitempty" jsonschema:"with from: no paths through these functions, types or packages. The function in from is always allowed"`
 }
 
 // callHierarchyHandler is the handler for the "go_call_hierarchy" tool.

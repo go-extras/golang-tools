@@ -85,6 +85,10 @@ func (h *handler) diagnoseFile(ctx context.Context, snapshot *cache.Snapshot, ur
 
 	actionMap := make(map[key]*protocol.CodeAction)
 	for _, action := range actions {
+		// An action can also carry only a command, or an edit without changes.
+		if action.Edit == nil || len(action.Edit.DocumentChanges) == 0 {
+			continue
+		}
 		for _, d := range action.Diagnostics {
 			k := key{d.MessageString(), d.Range}
 			if alt, ok := actionMap[k]; !ok || !alt.IsPreferred && action.IsPreferred {
@@ -115,8 +119,7 @@ func summarizeDiagnostics(ctx context.Context, snapshot *cache.Snapshot, w *stri
 		seen[text] = true
 		w.WriteString(text)
 
-		fix, ok := fixes[d]
-		if ok && fix.Edit != nil {
+		if fix, ok := fixes[d]; ok {
 			w.WriteString("Fix:\n")
 			if err := writeUnifiedDiff(ctx, snapshot, w, fix.Edit.DocumentChanges); err != nil {
 				return err
