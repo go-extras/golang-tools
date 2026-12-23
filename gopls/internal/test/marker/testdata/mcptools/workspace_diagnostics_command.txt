@@ -1,0 +1,29 @@
+This test checks that the "go_diagnostics" MCP tool shows no fix if the only fix
+of a problem is a command, such as "go get".
+
+-- flags --
+-mcp
+-ignore_extra_diags
+
+-- go.mod --
+module example.com
+
+go 1.21
+
+//@mcptool("go_diagnostics", `{"files":["$WORKDIR/a/a.go"]}`, output=diagnostics)
+
+-- a/a.go --
+package a
+
+import (
+	"fmt"
+
+	"example.org/missing/lib"
+)
+
+func F() { fmt.Println(lib.X) }
+
+-- @diagnostics --
+File `$WORKDIR/a/a.go` has the following diagnostics:
+6:2-6:27: [Error] could not import example.org/missing/lib (no required module provides package "example.org/missing/lib")
+
