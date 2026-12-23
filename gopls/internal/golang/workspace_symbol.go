@@ -39,6 +39,10 @@ type WorkspaceSymbolsOptions struct {
 	// experimental use (see microsoft/language-server-protocol#941).
 	Filter SymbolFilter
 
+	// SkipTests leaves out the declarations in _test.go files. They count
+	// before the limit of the result, so they cannot displace others.
+	SkipTests bool
+
 	// Matcher determines how well a symbol string matches a query.
 	//
 	// It must return a non-negative score indicating the quality of the match,
@@ -82,7 +86,7 @@ func WorkspaceSymbols(ctx context.Context, snapshots []*cache.Snapshot, query st
 
 	// A caller-supplied predicate may depend on mutable state. Searches
 	// across views also depend on the ordering of overlapping packages.
-	if len(snapshots) == 1 && opts.Filter == nil && cache.SharingEnabled() {
+	if len(snapshots) == 1 && opts.Filter == nil && !opts.SkipTests && cache.SharingEnabled() {
 		return snapshots[0].SearchSymbols(ctx, query, opts.Matcher, opts.Style, func() ([]protocol.SymbolInformation, error) {
 			return collectSymbols(ctx, snapshots, query, opts)
 		})
@@ -390,6 +394,9 @@ func collectSymbols(ctx context.Context, snapshots []*cache.Snapshot, query stri
 			mp := mps[i]
 			for i, syms := range sp.Symbols {
 				uri := sp.Files[i]
+				if opts.SkipTests && strings.HasSuffix(uri.Path(), "_test.go") {
+					continue
+				}
 				norm := filepath.ToSlash(uri.Path())
 				nm := strings.TrimPrefix(norm, folder)
 				if !pathIncluded(nm) {

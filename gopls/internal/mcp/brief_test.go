@@ -1,0 +1,112 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mcp
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/protocol"
+)
+
+func testLocation(line uint32, elem ...string) protocol.Location {
+	at := protocol.Position{Line: line}
+	return protocol.Location{URI: protocol.URIFromPath(filepath.Join(elem...)), Range: protocol.Range{Start: at, End: at}}
+}
+
+func TestBriefSymbols(t *testing.T) {
+	root, outside := filepath.Join(t.TempDir(), "root"), filepath.Join(t.TempDir(), "outside")
+	symbols := []protocol.SymbolInformation{
+		{Name: "lib.NewStore", Kind: protocol.Function, Location: testLocation(21, root, "lib", "store.go")},
+		{Name: "NewScore", Kind: protocol.Function, Location: testLocation(2, root, "score.go")},
+		{Name: "dep.NewStore.Renew", Kind: protocol.Field, Location: testLocation(8, outside, "dep.go")},
+	}
+	header := "Symbols that contain the query, the best first. Paths are relative to " + filepath.ToSlash(root) + "\n"
+	want := header + "\tlib.NewStore (function) lib/store.go:22\n" +
+		"\tdep.NewStore.Renew (field) " + filepath.ToSlash(filepath.Join(outside, "dep.go")) + ":9\n" +
+		"Left out: 1 that match only roughly.\n"
+	for _, query := range []string{"newstore", "'NewStore", "store new"} {
+		if got := briefSymbols(root, query, symbols); got != want {
+			t.Errorf("%q:\ngot  %s\nwant %s", query, got, want)
+		}
+	}
+	got := briefSymbols(root, "nwstr", symbols)
+	if !strings.HasPrefix(got, "No symbol contains the query. ") || strings.Count(got, "\n\t") != 3 || strings.Contains(got, "Left out") {
+		t.Errorf("rough matches: %s", got)
+	}
+
+	var many []protocol.SymbolInformation
+	for i := range briefMaxSymbols + 5 {
+		many = append(many, protocol.SymbolInformation{Name: fmt.Sprintf("Item%d", i), Kind: protocol.Class, Location: testLocation(0, root, "a.go")})
+	}
+	got = briefSymbols(root, "item", many)
+	if strings.Count(got, "(type) a.go:1\n") != briefMaxSymbols || !strings.Contains(got, "\nLeft out: 5 more. ") {
+		t.Errorf("many matches: %s", got)
+	}
+}
+
+func TestPackageInDirectory(t *testing.T) {
+	root := t.TempDir()
+	graph := &metadata.Graph{Packages: make(map[metadata.PackageID]*metadata.Package)}
+	for _, mp := range []*metadata.Package{
+		{ID: "example.com/m/lib", PkgPath: "example.com/m/lib"},
+		{ID: "example.com/m/lib [example.com/m/lib.test]", PkgPath: "example.com/m/lib", ForTest: "example.com/m/lib"},
+		{ID: "command-line-arguments", PkgPath: "command-line-arguments"},
+		{ID: "example.com/m/empty", PkgPath: "example.com/m/empty"},
+	} {
+		if mp.PkgPath != "example.com/m/empty" {
+			mp.CompiledGoFiles = []protocol.DocumentURI{protocol.URIFromPath(filepath.Join(root, "lib", "lib.go"))}
+		}
+		graph.Packages[mp.ID] = mp
+	}
+	for _, dir := range []string{"lib", "./lib", "lib/", filepath.Join(root, "lib")} {
+		if mp := packageInDirectory(graph, root, dir); mp == nil || mp.ID != "example.com/m/lib" {
+			t.Errorf("%s: got %v", dir, mp)
+		}
+	}
+	for _, dir := range []string{"empty", ".", "example.com/m/other"} {
+		if mp := packageInDirectory(graph, root, dir); mp != nil {
+			t.Errorf("%s: got %v, want nothing", dir, mp)
+		}
+	}
+}
+
+func TestFormatBriefReferences(t *testing.T) {
+	root := t.TempDir()
+	first := protocol.URIFromPath(filepath.Join(root, "a", "a.go"))
+	second := protocol.URIFromPath(filepath.Join(root, "b.go"))
+	last := protocol.URIFromPath(filepath.Join(root, "b_test.go"))
+	refs := map[protocol.DocumentURI][]briefReference{
+		first: {{line: 2, where: "declaration", text: "func F() {"}, {line: 9, where: "in (*T).M", text: "F(F)"}, {line: 9, where: "in (*T).M", text: "F(F)"}},
+		last:  {{line: 0, text: "F()"}},
+	}
+	for i := range briefMaxReferences - 3 {
+		refs[second] = append(refs[second], briefReference{line: uint32(i), text: "F()"})
+	}
+	got := formatBriefReferences(root, []protocol.DocumentURI{first, second, last}, refs)
+	want := fmt.Sprintf("References: %d in 3 files, with the declaration. Paths are relative to %s\n", briefMaxReferences+1, filepath.ToSlash(root)) +
+		fmt.Sprintf("The source line is shown for about %d of them, the others have only their line numbers.\n", briefMaxReferences) +
+		"a/a.go\n\t3 declaration: func F() {\n\t10 in (*T).M: F(F)\nb.go\n\t1: F()\n"
+	if !strings.HasPrefix(got, want) {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	// Nothing disappears without a word: the lines of the other files stay.
+	if !strings.HasSuffix(got, fmt.Sprintf("\t%d: F()\nb_test.go: 1\n", briefMaxReferences-3)) {
+		t.Errorf("end of the list: %s", got[len(got)-80:])
+	}
+}
+
+func TestBriefLine(t *testing.T) {
+	long := strings.Repeat("ж", briefMaxLine)
+	content := "one\n\t two \r\n" + long
+	for line, want := range []string{"one", "two", strings.Repeat("ж", briefMaxLine/2) + "...", ""} {
+		if got := briefLine(content, line); got != want {
+			t.Errorf("line %d: got %q, want %q", line, got, want)
+		}
+	}
+}

@@ -387,11 +387,7 @@ func cutPackage(mp *metadata.Package, symbol string) (string, bool) {
 }
 
 func (w *callWalker) position(uri protocol.DocumentURI, line uint32) string {
-	path := uri.Path()
-	if rel, err := filepath.Rel(w.root, path); err == nil && filepath.IsLocal(rel) {
-		path = rel
-	}
-	return fmt.Sprintf("%s:%d", filepath.ToSlash(path), line+1)
+	return fmt.Sprintf("%s:%d", shortPath(w.root, uri), line+1)
 }
 
 func isTestFile(uri protocol.DocumentURI) bool { return strings.HasSuffix(uri.Path(), "_test.go") }

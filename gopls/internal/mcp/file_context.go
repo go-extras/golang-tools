@@ -71,6 +71,12 @@ func (h *handler) fileContextHandler(ctx context.Context, req *mcp.CallToolReque
 
 	var result strings.Builder
 	fmt.Fprintf(&result, "File `%s` is in package %q.\n", params.File, pkg.Metadata().PkgPath)
+	if wantsBrief(req) {
+		if err := briefFileContext(ctx, snapshot, string(pkg.Metadata().PkgPath), otherFiles, &result); err != nil {
+			return nil, nil, err
+		}
+		return textResult(result.String()), nil, nil
+	}
 	fmt.Fprintf(&result, "Below is a summary of the APIs it uses from other files.\n")
 	fmt.Fprintf(&result, "To read the full API of any package, use go_package_api.\n")
 	for uri, decls := range otherFiles {

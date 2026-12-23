@@ -643,7 +643,7 @@ var actionMarkerFuncs = map[string]func(marker){
 	"token":            actionMarkerFunc(tokenMarker),
 	"typedef":          actionMarkerFunc(typedefMarker, "err"),
 	"workspacesymbol":  actionMarkerFunc(workspaceSymbolMarker),
-	"mcptool":          actionMarkerFunc(mcpToolMarker, "location", "output"),
+	"mcptool":          actionMarkerFunc(mcpToolMarker, "location", "output", "brief"),
 }
 
 // markerTest holds all the test data extracted from a test txtar archive.
@@ -2459,10 +2459,11 @@ func mcpToolMarker(mark marker, tool string, rawArgs string) {
 		args["location"] = loc
 	}
 
-	res, err := mark.run.env.MCPSession.CallTool(mark.ctx(), &mcp.CallToolParams{
-		Name:      tool,
-		Arguments: args,
-	})
+	call := &mcp.CallToolParams{Name: tool, Arguments: args}
+	if mark.namedArg("brief", false) {
+		call.Meta = mcp.Meta{"go-extras.github.io/gopls/brief": true}
+	}
+	res, err := mark.run.env.MCPSession.CallTool(mark.ctx(), call)
 	if err != nil {
 		mark.errorf("failed to call mcp tool: %v", err)
 		return
