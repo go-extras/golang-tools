@@ -370,11 +370,11 @@ func addToolByName(mcpServer *mcp.Server, h handler, name string) {
 			Name: "go_call_hierarchy",
 			Description: `Follows calls between Go functions: callers, callees, or the path between two functions.
 
-To find how one function reaches another, set "from": {"symbol": "lib.Engine.Process",
+To find how one function reaches another, pass both: {"symbol": "lib.Engine.Process",
 "from": "main.main"} returns the most direct call path and up to two others in one request,
 with the source line of each call and the conditions around it. For other paths, "through"
 and "avoid" list functions, types or packages that a path must or must not contain:
-"through": ["lib.Queue.handle"], "avoid": ["replay"].
+"through": ["lib.Queue.handle"], "avoid": ["replay"]. The start of a path is always allowed.
 
 To see who calls a function, pass {"symbol": "lib.T.Method"}. For the functions that
 it calls, add "direction": "callees". The answer is a tree with the position of each call.
