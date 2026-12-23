@@ -353,13 +353,14 @@ Here is the list of supported action markers:
 
     location name kind
 
-  - mcptool(name string, arg string, location=location, output=golden):
+  - mcptool(name string, arg string, location=location, output=golden, brief=bool):
     Executes an MCP tool call using the provided tool name and args (a
     JSON-encoded value). Any string or []string values in the JSON input object
     are modified to replace the substring '$WORKDIR' with the actual working
     directory of the test. Furthermore, if 'location' is provided, it is used
     to populate the 'location' property of the JSON input with the given LSP
-    source location. The test then asserts that the MCP server's response
+    source location. With brief=true, the call asks for the short form of the
+    answer. The test then asserts that the MCP server's response
     matches the content of the golden file identified by output. For
     portability, all filepath separators in the output are normalized to '/',
     even if they occur outside of a path context.

@@ -54,6 +54,9 @@ func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallTool
 	if err != nil {
 		return nil, nil, err
 	}
+	if wantsBrief(req) && len(refs) > 0 {
+		return textResult(briefReferences(ctx, snapshot, refs)), nil, nil
+	}
 	formatted, err := formatReferences(ctx, snapshot, refs)
 	return formatted, nil, err
 }

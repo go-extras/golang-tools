@@ -14,6 +14,8 @@ module example.com
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/a/a.go","symbol":"T.Bar"}`, output=aBar)
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"a.T.Bar"}`, output=aBar)
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"(a.T).Bar"}`, output=aBar)
+//@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"a.Foo"}`, output=aFooBrief, brief=true)
+//@mcptool("go_symbol_references", `{"file":"$WORKDIR/a/a.go","symbol":"T.Bar"}`, output=aBarBrief, brief=true)
 
 -- a/a.go --
 package a
@@ -61,3 +63,14 @@ Located in the file: $WORKDIR/a/a.go
 The reference is located on line 11, which has content `func (T) Bar() {}`
 The reference is the declaration of method T.Bar of package example.com/a
 
+-- @aFooBrief --
+References: 3 in 2 files, with the declaration. Paths are relative to $WORKDIR
+a/a.go
+	3 declaration: func Foo() {}
+	6 in callFoo: Foo()
+b/b.go
+	6 in callFoo: a.Foo()
+-- @aBarBrief --
+References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
+a/a.go
+	11 declaration: func (T) Bar() {}
