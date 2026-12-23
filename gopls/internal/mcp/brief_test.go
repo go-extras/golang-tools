@@ -7,6 +7,7 @@ package mcp
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,16 +36,23 @@ func TestBriefSymbols(t *testing.T) {
 			t.Errorf("%q:\ngot  %s\nwant %s", query, got, want)
 		}
 	}
-	got := briefSymbols(root, "nwstr", symbols)
-	if !strings.HasPrefix(got, "No symbol contains the query. ") || strings.Count(got, "\n\t") != 3 || strings.Contains(got, "Left out") {
-		t.Errorf("rough matches: %s", got)
+	// Dependencies help only if the project has nothing similar.
+	for _, test := range []struct {
+		symbols     []protocol.SymbolInformation
+		shown, left int
+	}{{symbols, 2, 1}, {symbols[2:], 1, 0}, {slices.Repeat(symbols[:1], briefMaxRough+3), briefMaxRough, 3}} {
+		got := briefSymbols(root, "nwstr", test.symbols)
+		left := strings.Contains(got, fmt.Sprintf("\nLeft out: %d that match only roughly.\n", test.left))
+		if !strings.HasPrefix(got, "No symbol contains the query. ") || strings.Count(got, "\n\t") != test.shown || left != (test.left > 0) {
+			t.Errorf("rough matches, want %d and %d left out: %s", test.shown, test.left, got)
+		}
 	}
 
 	var many []protocol.SymbolInformation
 	for i := range briefMaxSymbols + 5 {
 		many = append(many, protocol.SymbolInformation{Name: fmt.Sprintf("Item%d", i), Kind: protocol.Class, Location: testLocation(0, root, "a.go")})
 	}
-	got = briefSymbols(root, "item", many)
+	got := briefSymbols(root, "item", many)
 	if strings.Count(got, "(type) a.go:1\n") != briefMaxSymbols || !strings.Contains(got, "\nLeft out: 5 more. ") {
 		t.Errorf("many matches: %s", got)
 	}
