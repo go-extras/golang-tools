@@ -39,12 +39,15 @@ The object has 3 references. Their locations are listed below
 Reference 1
 Located in the file: $WORKDIR/a/a.go
 The reference is located on line 3, which has content `func Foo() {} //@loc(Foo, "Foo")`
+The reference is the declaration of function Foo of package example.com/a
 
 Reference 2
 Located in the file: $WORKDIR/a/a.go
 The reference is located on line 6, which has content `Foo()`
+The reference is in function callFoo of package example.com/a
 
 Reference 3
 Located in the file: $WORKDIR/b/b.go
 The reference is located on line 6, which has content `a.Foo()`
+The reference is in function callFoo of package example.com/b
 

@@ -12,6 +12,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/golang"
 	"golang.org/x/tools/gopls/internal/protocol"
 )
@@ -42,6 +44,7 @@ func formatReferences(ctx context.Context, snapshot *cache.Snapshot, refs []prot
 	}
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "The object has %v references. Their locations are listed below\n", len(refs))
+	seen := make(map[protocol.DocumentURI]bool)
 	for i, r := range refs {
 		fmt.Fprintf(&builder, "Reference %d\n", i+1)
 		fmt.Fprintf(&builder, "Located in the file: %s\n", filepath.ToSlash(r.URI.Path()))
@@ -63,7 +66,38 @@ func formatReferences(ctx context.Context, snapshot *cache.Snapshot, refs []prot
 			continue
 		}
 		fmt.Fprintf(&builder, "The reference is located on line %v, which has content `%s`\n", r.Range.Start.Line+1, lineContent)
+		if where := referenceContext(ctx, snapshot, r, seen[r.URI]); where != "" {
+			builder.WriteString(where + "\n")
+		}
+		seen[r.URI] = true
 		builder.WriteString("\n")
 	}
 	return textResult(builder.String()), nil
+}
+
+// referenceContext describes the declaration around a reference, or returns ""
+// if the file is not Go source. The earlier flag says that the list already
+// has a reference in the same file.
+func referenceContext(ctx context.Context, snapshot *cache.Snapshot, ref protocol.Location, earlier bool) string {
+	fh, err := snapshot.ReadFile(ctx, ref.URI)
+	if err != nil || snapshot.FileKind(fh) != file.Go {
+		return ""
+	}
+	pgf, err := snapshot.ParseGo(ctx, fh, parsego.Full)
+	if err != nil {
+		return ""
+	}
+	start, end, err := pgf.RangePos(ref.Range)
+	if err != nil {
+		return ""
+	}
+	cur, ok := pgf.Cursor().FindByPos(start, end)
+	if !ok {
+		return ""
+	}
+	pkgPath := ""
+	if mp, err := snapshot.NarrowestMetadataForFile(ctx, ref.URI); err == nil {
+		pkgPath = string(mp.PkgPath)
+	}
+	return describeReference(pkgPath, cur, earlier)
 }

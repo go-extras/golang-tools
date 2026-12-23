@@ -317,6 +317,7 @@ func NewServer(session *cache.Session, lspServer protocol.Server, rootsHandler f
 		"go_diagnostics",
 		"go_rename_symbol",
 		"go_symbol_references",
+		"go_call_hierarchy",
 		"go_search",
 		"go_file_context",
 		"go_vulncheck"}
@@ -364,6 +365,26 @@ func NewServer(session *cache.Session, lspServer protocol.Server, rootsHandler f
 
 func addToolByName(mcpServer *mcp.Server, h handler, name string) {
 	switch name {
+	case "go_call_hierarchy":
+		mcp.AddTool(mcpServer, &mcp.Tool{
+			Name: "go_call_hierarchy",
+			Description: `Follows calls between Go functions: callers, callees, or the path between two functions.
+
+To find how one function reaches another, set "from": {"symbol": "lib.Engine.Process",
+"from": "main.main"} returns the shortest call paths in one request.
+
+To see who calls a function, pass {"symbol": "lib.T.Method"}. For the functions that
+it calls, add "direction": "callees". The answer is a tree with the position of each call.
+
+A symbol is qualified with its package name or import path. With "file" it can also be
+a name that is visible in that file, such as "Foo" or "T.Method".
+
+Functions that are passed as values, such as handlers, are followed and marked, and so
+are calls through interfaces. Test files are left out unless "include_tests" is set.
+Large answers are cut and say so.
+`,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, h.callHierarchyHandler)
 	case "go_context":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_context",

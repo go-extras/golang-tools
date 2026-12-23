@@ -1,0 +1,1403 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mcp
+
+import (
+	"cmp"
+	"container/heap"
+	"context"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/types"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/tools/go/ast/edge"
+	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/go/types/typeutil"
+	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/golang"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/util/safetoken"
+)
+
+// Limits of one go_call_hierarchy request. They bound the work of a search in
+// a large workspace and the size of the answer.
+const (
+	callsDefaultDepth = 2
+	callsMaxDepth     = 8
+	callsMaxTree      = 150              // functions in a tree
+	callsMaxSiblings  = 40               // callers or callees of one function
+	callsMaxSearch    = 1500             // functions expanded for a path
+	callsMaxPaths     = 3                // in an answer
+	callsMaxImpls     = 6                // implementations named for an interface method
+	callsMaxPackages  = 64               // type-checked packages kept in memory
+	callsMaxOutside   = 3                // interfaces of other modules followed to their calls
+	callsMinExtra     = 4 * time.Second  // to look for more paths after the first
+	callsTimeout      = 18 * time.Second // of a search
+)
+
+type callHierarchyParams struct {
+	Symbol       string `json:"symbol" jsonschema:"the function or method, such as Foo, T.Method or lib.T.Method. Without file, qualify it with its package name or path, such as main.main or example.com/lib.T.Method"`
+	File         string `json:"file,omitempty" jsonschema:"the absolute path to a file that declares or uses the symbol. Omit it for a package-qualified symbol"`
+	Direction    string `json:"direction,omitempty" jsonschema:"callers (default) or callees"`
+	Depth        int    `json:"depth,omitempty" jsonschema:"the number of levels, 1 to 8 (default 2)"`
+	From         string `json:"from,omitempty" jsonschema:"find the shortest call paths from this function to symbol, for example main.main. Direction and depth do not apply"`
+	FromFile     string `json:"from_file,omitempty" jsonschema:"the absolute path to a file that declares or uses from"`
+	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"also follow calls in _test.go files"`
+}
+
+// callHierarchyHandler is the handler for the "go_call_hierarchy" tool.
+func (h *handler) callHierarchyHandler(ctx context.Context, req *mcp.CallToolRequest, params callHierarchyParams) (*mcp.CallToolResult, any, error) {
+	countGoCallHierarchyMCP.Inc()
+	switch params.Direction {
+	case "", "callers", "callees":
+	default:
+		return nil, nil, fmt.Errorf("invalid direction %q: use callers or callees", params.Direction)
+	}
+	if params.Depth < 0 || params.Depth > callsMaxDepth {
+		return nil, nil, fmt.Errorf("invalid depth %d: use 1 to %d", params.Depth, callsMaxDepth)
+	}
+
+	// Both symbols must come from one snapshot. A file brings the changes on
+	// disk into the session, so resolve against the snapshot that it returns.
+	var (
+		snapshot *cache.Snapshot
+		release  func()
+		err      error
+	)
+	switch {
+	case params.File != "":
+		_, snapshot, release, err = h.fileOf(ctx, params.File)
+	case params.FromFile != "":
+		_, snapshot, release, err = h.fileOf(ctx, params.FromFile)
+	default:
+		snapshot, release, err = h.snapshot()
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+
+	w, err := newCallWalker(ctx, snapshot, params.IncludeTests)
+	if err != nil {
+		return nil, nil, err
+	}
+	targets, err := w.resolve(ctx, params.File, params.Symbol)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(targets) > 1 {
+		return nil, nil, fmt.Errorf("%q is ambiguous. Qualify it with the package path, or set file:\n%s", params.Symbol, w.declarations(targets))
+	}
+	var starts []*callNode
+	if params.From != "" {
+		if starts, err = w.resolve(ctx, params.FromFile, params.From); err != nil {
+			return nil, nil, err
+		}
+	}
+	// Calls of test functions are only in test files.
+	for _, n := range append(slices.Clip(starts), targets[0]) {
+		w.tests = w.tests || isTestFile(n.loc.URI)
+	}
+
+	search, cancel := context.WithTimeout(ctx, callsTimeout)
+	defer cancel()
+	var text string
+	if params.From != "" {
+		text, err = w.paths(search, starts, targets[0])
+	} else {
+		text, err = w.tree(search, targets[0], params.Direction == "callees", cmp.Or(params.Depth, callsDefaultDepth))
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return textResult(text), nil, nil
+}
+
+// A callNode is a function, a method, an interface method or a package
+// variable whose initializer calls functions.
+type callNode struct {
+	key     callKey
+	name    string // such as (*lib.T).Method
+	loc     protocol.Location
+	method  bool // concrete method
+	iface   bool // interface method
+	value   bool // package variable
+	entry   bool // called by the runtime: main.main and init
+	dynamic bool // function value, target unknown
+}
+
+// A callKey identifies a declaration by the position of its name.
+type callKey struct {
+	uri    protocol.DocumentURI
+	offset int
+}
+
+type callKind int
+
+const (
+	plainCall      callKind = iota
+	passedValue             // the function is passed on, not called
+	variableUse             // the package variable is used
+	dynamicCall             // a function value is called, target unknown
+	implementation          // of an interface method
+)
+
+// A callManner says how a function is called.
+type callManner struct {
+	kind callKind
+	via  *callNode // interface method that stands between caller and callee
+	note string    // such as "go" or "defer"
+}
+
+type callSite struct {
+	callManner
+	uri  protocol.DocumentURI
+	line uint32
+}
+
+// A callEdge leads from a function to one of its callers or callees.
+type callEdge struct {
+	node  *callNode
+	sites []callSite
+}
+
+// calls is the result of expanding a node in one direction.
+type calls struct {
+	edges   []callEdge
+	outside []string // functions of other modules, for callees
+	note    string
+}
+
+type typedFile struct {
+	pkg *cache.Package
+	pgf *parsego.File
+}
+
+// A callWalker answers one request. It keeps what it learned about files and
+// functions, because a search returns to the same ones.
+type callWalker struct {
+	snapshot  *cache.Snapshot
+	tests     bool
+	root      string
+	packages  []*metadata.Package           // of the workspace, test variants last
+	files     map[protocol.DocumentURI]bool // Go files of the workspace
+	workspace map[metadata.PackagePath]bool
+
+	typed     map[protocol.DocumentURI]typedFile
+	checked   int // packages in typed
+	parsed    map[protocol.DocumentURI]*parsego.File
+	nodes     map[callKey]*callNode
+	callersOf map[callKey]calls
+	impls     map[callKey][]*callNode
+	implCount map[callKey]int
+	usedIface map[callKey]*callNode // named in the answer
+
+	skippedTests int
+}
+
+func newCallWalker(ctx context.Context, snapshot *cache.Snapshot, tests bool) (*callWalker, error) {
+	workspace, err := snapshot.WorkspaceMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+	w := &callWalker{
+		snapshot:  snapshot,
+		tests:     tests,
+		root:      snapshot.Folder().Path(),
+		workspace: make(map[metadata.PackagePath]bool),
+		files:     make(map[protocol.DocumentURI]bool),
+		typed:     make(map[protocol.DocumentURI]typedFile),
+		parsed:    make(map[protocol.DocumentURI]*parsego.File),
+		nodes:     make(map[callKey]*callNode),
+		callersOf: make(map[callKey]calls),
+		impls:     make(map[callKey][]*callNode),
+		implCount: make(map[callKey]int),
+		usedIface: make(map[callKey]*callNode),
+	}
+	for _, mp := range workspace {
+		w.workspace[mp.PkgPath] = true
+		for _, uri := range mp.CompiledGoFiles {
+			w.files[uri] = true
+		}
+		if len(mp.CompiledGoFiles) > 0 {
+			w.packages = append(w.packages, mp)
+		}
+	}
+	slices.SortFunc(w.packages, func(a, b *metadata.Package) int {
+		return cmp.Or(cmp.Compare(a.ForTest, b.ForTest), cmp.Compare(a.ID, b.ID))
+	})
+	return w, nil
+}
+
+// resolve finds the functions that a request names. Only a package-qualified
+// symbol without a file can stand for more than one.
+func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callNode, error) {
+	symbol = plainReceiver(strings.TrimSpace(symbol))
+	if path != "" {
+		uri := protocol.URIFromPath(path)
+		loc, err := symbolLocation(ctx, w.snapshot, uri, symbol)
+		if err != nil {
+			// The file can also belong to the package that qualifies the
+			// symbol, as in main.main.
+			if _, name, ok := strings.Cut(symbol, "."); ok {
+				if inner, innerErr := symbolLocation(ctx, w.snapshot, uri, name); innerErr == nil {
+					loc, err = inner, nil
+				}
+			}
+		}
+		if err != nil {
+			// The symbol can belong to a package that the file does not import.
+			if found, foundErr := w.resolve(ctx, "", symbol); foundErr == nil {
+				return found, nil
+			}
+			return nil, err
+		}
+		n, err := w.nodeAt(ctx, loc)
+		if err != nil {
+			return nil, err
+		}
+		if n == nil || n.value {
+			return nil, notFunction(symbol)
+		}
+		return []*callNode{n}, nil
+	}
+
+	if !strings.Contains(symbol, ".") {
+		return nil, fmt.Errorf("%q has no package. Write it as package.Function or package.Type.Method, or set file", symbol)
+	}
+	var found []*callNode
+	var known, other bool
+	for _, mp := range w.packages {
+		file := mp.CompiledGoFiles[0]
+		if mp.ForTest != "" {
+			// Look at a test variant only for symbols of its test files.
+			i := slices.IndexFunc(mp.CompiledGoFiles, isTestFile)
+			if i < 0 || len(found) > 0 {
+				continue
+			}
+			file = mp.CompiledGoFiles[i]
+		}
+		name, ok := cutPackage(mp, symbol)
+		if !ok {
+			continue
+		}
+		known = true
+		loc, err := symbolLocation(ctx, w.snapshot, file, name)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		n, err := w.nodeAt(ctx, loc)
+		if err != nil {
+			return nil, err
+		}
+		if n == nil || n.value {
+			other = true
+		} else if !slices.Contains(found, n) {
+			found = append(found, n)
+		}
+	}
+	switch {
+	case len(found) > 0:
+		return found, nil
+	case other:
+		return nil, notFunction(symbol)
+	case known:
+		return nil, fmt.Errorf("no function or method %s in the workspace", symbol)
+	}
+	return nil, fmt.Errorf("no package in the workspace matches %q. Use the package name or its import path, or set file", symbol)
+}
+
+func notFunction(symbol string) error {
+	return fmt.Errorf("%s is not a function or method. Use go_symbol_references for other symbols", symbol)
+}
+
+// cutPackage removes the name, the import path or its last elements from a
+// qualified symbol.
+func cutPackage(mp *metadata.Package, symbol string) (string, bool) {
+	if name, ok := strings.CutPrefix(symbol, string(mp.Name)+"."); ok {
+		return name, true
+	}
+	path := string(mp.PkgPath)
+	for {
+		if name, ok := strings.CutPrefix(symbol, path+"."); ok {
+			return name, true
+		}
+		_, rest, ok := strings.Cut(path, "/")
+		if !ok {
+			return "", false
+		}
+		path = rest
+	}
+}
+
+func (w *callWalker) declarations(nodes []*callNode) string {
+	var b strings.Builder
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "%s %s\n", n.name, w.position(n.loc.URI, n.loc.Range.Start.Line))
+	}
+	return b.String()
+}
+
+func (w *callWalker) position(uri protocol.DocumentURI, line uint32) string {
+	path := uri.Path()
+	if rel, err := filepath.Rel(w.root, path); err == nil && filepath.IsLocal(rel) {
+		path = rel
+	}
+	return fmt.Sprintf("%s:%d", filepath.ToSlash(path), line+1)
+}
+
+func isTestFile(uri protocol.DocumentURI) bool { return strings.HasSuffix(uri.Path(), "_test.go") }
+
+// check returns the type-checked package of a file.
+func (w *callWalker) check(ctx context.Context, uri protocol.DocumentURI) (typedFile, error) {
+	if f, ok := w.typed[uri]; ok {
+		return f, nil
+	}
+	pkg, pgf, err := golang.NarrowestPackageForFile(ctx, w.snapshot, uri)
+	if err != nil {
+		return typedFile{}, err
+	}
+	if w.checked++; w.checked > callsMaxPackages {
+		clear(w.typed)
+		clear(w.parsed)
+		w.checked = 1
+	}
+	// The other files of the package need no second check.
+	for _, other := range pkg.CompiledGoFiles() {
+		if _, ok := w.typed[other.URI]; !ok && isTestFile(other.URI) == isTestFile(uri) {
+			w.typed[other.URI] = typedFile{pkg, other}
+		}
+	}
+	f := typedFile{pkg, pgf}
+	w.typed[uri] = f
+	return f, nil
+}
+
+func (w *callWalker) parse(ctx context.Context, uri protocol.DocumentURI) (*parsego.File, error) {
+	if f, ok := w.typed[uri]; ok {
+		return f.pgf, nil
+	}
+	if pgf, ok := w.parsed[uri]; ok {
+		return pgf, nil
+	}
+	fh, err := w.snapshot.ReadFile(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	pgf, err := w.snapshot.ParseGo(ctx, fh, parsego.Full)
+	if err != nil {
+		return nil, err
+	}
+	w.parsed[uri] = pgf
+	return pgf, nil
+}
+
+// nodeAt returns the function or package variable whose name is declared at
+// loc. It returns nil for any other declaration.
+func (w *callWalker) nodeAt(ctx context.Context, loc protocol.Location) (*callNode, error) {
+	pgf, err := w.parse(ctx, loc.URI)
+	if err != nil {
+		return nil, err
+	}
+	start, end, err := pgf.RangePos(loc.Range)
+	if err != nil {
+		return nil, err
+	}
+	cur, ok := pgf.Cursor().FindByPos(start, end)
+	if !ok {
+		return nil, nil
+	}
+	return w.declared(pgf, cur)
+}
+
+// declared returns the node whose name is at cur.
+func (w *callWalker) declared(pgf *parsego.File, cur inspector.Cursor) (*callNode, error) {
+	id, ok := cur.Node().(*ast.Ident)
+	if !ok {
+		return nil, nil
+	}
+	offset, err := safetoken.Offset(pgf.Tok, id.Pos())
+	if err != nil {
+		return nil, err
+	}
+	key := callKey{pgf.URI, offset}
+	if n, ok := w.nodes[key]; ok {
+		return n, nil
+	}
+	name, kind := declarationName(pgf.File.Name.Name, cur)
+	n := &callNode{key: key}
+	switch kind {
+	case funcDeclaration:
+		n.entry = id.Name == "init" || id.Name == "main" && pgf.File.Name.Name == "main"
+	case methodDeclaration:
+		n.method = true
+	case interfaceMethodDeclaration:
+		n.iface = true
+	case variableDeclaration:
+		n.value = true
+		n.entry = id.Name == "_"
+	default:
+		return nil, nil
+	}
+	n.name = name
+	n.loc, err = pgf.NodeLocation(id)
+	if err != nil {
+		return nil, err
+	}
+	w.nodes[key] = n
+	return n, nil
+}
+
+// use describes the role of an identifier that refers to a function.
+func use(cur inspector.Cursor) (kind callKind, note string) {
+	kind = passedValue
+climb:
+	for {
+		switch cur.ParentEdgeKind() {
+		case edge.SelectorExpr_Sel, edge.IndexExpr_X, edge.IndexListExpr_X, edge.ParenExpr_X:
+			cur = cur.Parent()
+		case edge.CallExpr_Fun:
+			kind = plainCall
+			cur = cur.Parent()
+			break climb
+		default:
+			break climb
+		}
+	}
+	if kind == plainCall {
+		note = startedBy(cur)
+	}
+	// A function literal belongs to the named function around it, but it can
+	// run at another time.
+	for lit := range cur.Enclosing((*ast.FuncLit)(nil)) {
+		if note != "" {
+			break
+		}
+		note = "in a function literal"
+		if lit.ParentEdgeKind() == edge.CallExpr_Fun {
+			switch startedBy(lit.Parent()) {
+			case "go":
+				note = "in a goroutine"
+			case "defer":
+				note = "deferred"
+			default:
+				note = "" // called at once
+			}
+		}
+	}
+	return kind, note
+}
+
+func startedBy(call inspector.Cursor) string {
+	switch call.ParentEdgeKind() {
+	case edge.GoStmt_Call:
+		return "go"
+	case edge.DeferStmt_Call:
+		return "defer"
+	}
+	return ""
+}
+
+// callers returns the uses of a function, grouped by the function that
+// contains them.
+func (w *callWalker) callers(ctx context.Context, n *callNode) (calls, error) {
+	if c, ok := w.callersOf[n.key]; ok {
+		return c, nil
+	}
+	var c calls
+	if !n.entry {
+		var err error
+		if c.edges, err = w.uses(ctx, n, n); err != nil {
+			return calls{}, err
+		}
+		// The references of a method include calls through interfaces of the
+		// workspace. Follow the interfaces of other modules, such as
+		// http.Handler, only where the chain would end otherwise.
+		if len(c.edges) == 0 && n.method {
+			supers, _, err := w.implementations(ctx, n)
+			if err != nil {
+				return calls{}, err
+			}
+			var names []string
+			for _, super := range supers {
+				if len(names) == callsMaxOutside {
+					break
+				}
+				names = append(names, super.name)
+				edges, err := w.uses(ctx, n, super)
+				if err != nil {
+					return calls{}, err
+				}
+				c.edges = append(c.edges, edges...)
+			}
+			if len(names) > 0 {
+				c.note = "implements " + strings.Join(names, ", ") + ", code outside the workspace can call it"
+			}
+		}
+	}
+	w.callersOf[n.key] = c
+	return c, nil
+}
+
+// uses finds the calls that can reach n in the references to queried, which is
+// n itself or an interface method that n implements.
+func (w *callWalker) uses(ctx context.Context, n, queried *callNode) ([]callEdge, error) {
+	fh, err := w.snapshot.ReadFile(ctx, queried.loc.URI)
+	if err != nil {
+		return nil, err
+	}
+	refs, err := golang.References(ctx, w.snapshot, fh, queried.loc.Range, false)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("references to %s: %w", queried.name, err)
+	}
+	var edges edgeList
+	for _, ref := range refs {
+		if isTestFile(ref.URI) && !w.tests {
+			w.skippedTests++
+			continue
+		}
+		site := callSite{uri: ref.URI, line: ref.Range.Start.Line}
+		if !strings.HasSuffix(ref.URI.Path(), ".go") {
+			edges.add(&callNode{key: callKey{uri: ref.URI}, name: "assembly", loc: protocol.Location{URI: ref.URI}, entry: true}, site)
+			continue
+		}
+		if !w.files[ref.URI] {
+			continue // in the module that declares an interface
+		}
+		f, err := w.check(ctx, ref.URI)
+		if err != nil {
+			return nil, err
+		}
+		start, end, err := f.pgf.RangePos(ref.Range)
+		if err != nil {
+			return nil, err
+		}
+		cur, ok := f.pgf.Cursor().FindByPos(start, end)
+		if !ok {
+			continue
+		}
+		id, ok := cur.Node().(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if fn, ok := f.pkg.TypesInfo().Uses[id].(*types.Func); ok {
+			fn = fn.Origin()
+			site.kind, site.note = use(cur)
+			if !samePosition(f.pkg, fn, n) {
+				if !isInterfaceMethod(fn) {
+					continue // a corresponding method of another type
+				}
+				if site.via, err = w.nodeOf(ctx, f.pkg, fn); err != nil {
+					return nil, err
+				}
+				if site.via == nil {
+					continue
+				}
+			}
+		} else if n.value {
+			site.kind = variableUse
+		} else {
+			continue
+		}
+		caller, err := w.enclosing(f.pgf, cur)
+		if err != nil {
+			return nil, err
+		}
+		if caller != nil { // not in a type or constant declaration
+			edges.add(caller, site)
+		}
+	}
+	return edges.list, nil
+}
+
+func isInterfaceMethod(fn *types.Func) bool {
+	recv := fn.Signature().Recv()
+	return recv != nil && types.IsInterface(recv.Type())
+}
+
+func samePosition(pkg *cache.Package, fn *types.Func, n *callNode) bool {
+	if !fn.Pos().IsValid() {
+		return false
+	}
+	posn := safetoken.StartPosition(pkg.FileSet(), fn.Pos())
+	return posn.Offset == n.key.offset && protocol.URIFromPath(posn.Filename) == n.key.uri
+}
+
+// nodeOf returns the node of a function that is used in pkg. It returns nil
+// for functions without a declaration in Go source, such as error.Error.
+func (w *callWalker) nodeOf(ctx context.Context, pkg *cache.Package, fn *types.Func) (*callNode, error) {
+	if !fn.Pos().IsValid() {
+		return nil, nil
+	}
+	posn := safetoken.StartPosition(pkg.FileSet(), fn.Pos())
+	if n, ok := w.nodes[callKey{protocol.URIFromPath(posn.Filename), posn.Offset}]; ok {
+		return n, nil
+	}
+	loc, err := golang.ObjectLocation(ctx, pkg.FileSet(), w.snapshot, fn)
+	if err != nil {
+		return nil, err
+	}
+	return w.nodeAt(ctx, loc)
+}
+
+// enclosing returns the named function or the package variable that contains
+// cur. Function literals belong to the declaration around them.
+func (w *callWalker) enclosing(pgf *parsego.File, cur inspector.Cursor) (*callNode, error) {
+	decl, ok := enclosingDeclaration(cur)
+	if !ok {
+		return nil, nil
+	}
+	return w.declared(pgf, decl)
+}
+
+// implementations returns the methods that implement an interface method, or
+// the interface methods that a concrete method implements. The second result
+// counts all of them.
+func (w *callWalker) implementations(ctx context.Context, n *callNode) ([]*callNode, int, error) {
+	if nodes, ok := w.impls[n.key]; ok {
+		return nodes, w.implCount[n.key], nil
+	}
+	fh, err := w.snapshot.ReadFile(ctx, n.loc.URI)
+	if err != nil {
+		return nil, 0, err
+	}
+	locs, err := golang.Implementation(ctx, w.snapshot, fh, n.loc.Range)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		locs = nil // no method set, for example in a package with errors
+	}
+	locs = slices.DeleteFunc(locs, func(loc protocol.Location) bool { return isTestFile(loc.URI) && !w.tests })
+	slices.SortStableFunc(locs, func(a, b protocol.Location) int {
+		switch {
+		case w.files[a.URI] && !w.files[b.URI]:
+			return -1
+		case !w.files[a.URI] && w.files[b.URI]:
+			return 1
+		}
+		return 0
+	})
+	var nodes []*callNode
+	count := 0
+	for _, loc := range locs {
+		if len(nodes) == callsMaxSiblings {
+			count++
+			continue
+		}
+		impl, err := w.nodeAt(ctx, loc)
+		if err != nil {
+			return nil, 0, err
+		}
+		// The query also returns interfaces that extend an interface.
+		if impl == nil || impl.iface == n.iface {
+			continue
+		}
+		count++
+		nodes = append(nodes, impl)
+	}
+	w.impls[n.key], w.implCount[n.key] = nodes, count
+	return nodes, count, nil
+}
+
+// callees returns the functions that a function calls or passes on, in source
+// order. For an interface method these are its implementations.
+func (w *callWalker) callees(ctx context.Context, n *callNode) (calls, error) {
+	var c calls
+	if n.iface {
+		impls, count, err := w.implementations(ctx, n)
+		if err != nil {
+			return c, err
+		}
+		for _, impl := range impls {
+			site := callSite{uri: impl.loc.URI, line: impl.loc.Range.Start.Line}
+			site.kind = implementation
+			c.edges = append(c.edges, callEdge{impl, []callSite{site}})
+		}
+		if count == 0 {
+			c.note = "no implementation in the loaded packages"
+		} else if more := count - len(impls); more > 0 {
+			c.note = fmt.Sprintf("cut, %d more implementations", more)
+		}
+		return c, nil
+	}
+	if !w.files[n.loc.URI] {
+		c.note = "outside the workspace"
+		return c, nil
+	}
+	f, err := w.check(ctx, n.loc.URI)
+	if err != nil {
+		return c, err
+	}
+	start, end, err := f.pgf.RangePos(n.loc.Range)
+	if err != nil {
+		return c, err
+	}
+	name, ok := f.pgf.Cursor().FindByPos(start, end)
+	if !ok || name.ParentEdgeKind() != edge.FuncDecl_Name {
+		return c, nil
+	}
+	decl := name.Parent()
+	if decl.Node().(*ast.FuncDecl).Body == nil {
+		c.note = "implemented outside Go"
+		return c, nil
+	}
+	info := f.pkg.TypesInfo()
+	var edges edgeList
+	outside := make(map[string]bool)
+	for cur := range decl.Preorder((*ast.CallExpr)(nil), (*ast.Ident)(nil)) {
+		line := func() (callSite, error) {
+			rng, err := f.pgf.NodeRange(cur.Node())
+			return callSite{uri: f.pgf.URI, line: rng.Start.Line}, err
+		}
+		switch node := cur.Node().(type) {
+		case *ast.CallExpr:
+			fun := ast.Unparen(node.Fun)
+			if _, ok := fun.(*ast.FuncLit); ok || info.Types[fun].IsType() {
+				continue
+			}
+			switch typeutil.Callee(info, node).(type) {
+			case *types.Func, *types.Builtin:
+				continue
+			}
+			if t := info.TypeOf(fun); t == nil || !isFuncType(t) {
+				continue
+			}
+			site, err := line()
+			if err != nil {
+				return c, err
+			}
+			site.kind, site.note = dynamicCall, startedBy(cur)
+			text := types.ExprString(fun)
+			if len(text) > 60 {
+				text = text[:57] + "..."
+			}
+			edges.add(&callNode{key: callKey{uri: protocol.DocumentURI(text)}, name: text, dynamic: true}, site)
+		case *ast.Ident:
+			fn, ok := info.Uses[node].(*types.Func)
+			if !ok {
+				continue
+			}
+			fn = fn.Origin()
+			if fn.Pkg() == nil || !w.workspace[metadata.PackagePath(fn.Pkg().Path())] {
+				outside[functionName(fn)] = true
+				continue
+			}
+			callee, err := w.nodeOf(ctx, f.pkg, fn)
+			if err != nil {
+				return c, err
+			}
+			if callee == nil {
+				continue
+			}
+			site, err := line()
+			if err != nil {
+				return c, err
+			}
+			site.kind, site.note = use(cur)
+			edges.add(callee, site)
+		}
+	}
+	c.edges = edges.list
+	c.outside = slices.Sorted(maps.Keys(outside))
+	return c, nil
+}
+
+func isFuncType(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Signature)
+	return ok
+}
+
+// functionName names a function that has no node.
+func functionName(fn *types.Func) string {
+	name := fn.Name()
+	if recv := fn.Signature().Recv(); recv != nil {
+		t := types.Unalias(recv.Type())
+		pointer := ""
+		if p, ok := t.(*types.Pointer); ok {
+			t, pointer = types.Unalias(p.Elem()), "*"
+		}
+		typeName := "interface"
+		if named, ok := t.(*types.Named); ok {
+			typeName = named.Obj().Name()
+			if pkg := named.Obj().Pkg(); pkg != nil {
+				typeName = pkg.Name() + "." + typeName
+			}
+		}
+		if pointer != "" {
+			typeName = "(*" + typeName + ")"
+		}
+		return typeName + "." + name
+	}
+	if fn.Pkg() != nil {
+		return fn.Pkg().Name() + "." + name
+	}
+	return name
+}
+
+// An edgeList has one edge for each function.
+type edgeList struct {
+	list  []callEdge
+	index map[callKey]int
+}
+
+func (l *edgeList) add(n *callNode, site callSite) {
+	if i, ok := l.index[n.key]; ok {
+		l.list[i].sites = append(l.list[i].sites, site)
+		return
+	}
+	if l.index == nil {
+		l.index = make(map[callKey]int)
+	}
+	l.index[n.key] = len(l.list)
+	l.list = append(l.list, callEdge{n, []callSite{site}})
+}
+
+// A siteGroup holds calls of the same manner.
+type siteGroup struct {
+	callManner
+	sites []callSite
+}
+
+func groupSites(sites []callSite) []siteGroup {
+	var groups []siteGroup
+	for _, s := range sites {
+		i := slices.IndexFunc(groups, func(g siteGroup) bool { return g.callManner == s.callManner })
+		if i < 0 {
+			i = len(groups)
+			groups = append(groups, siteGroup{callManner: s.callManner})
+		}
+		groups[i].sites = append(groups[i].sites, s)
+	}
+	return groups
+}
+
+// positions prints the sites of a group, each file only once.
+func (w *callWalker) positions(g siteGroup) string {
+	const most = 8
+	var b strings.Builder
+	for i, s := range g.sites {
+		switch {
+		case i == most:
+			fmt.Fprintf(&b, " and %d more", len(g.sites)-most)
+			return b.String()
+		case i > 0 && s.uri == g.sites[i-1].uri:
+			fmt.Fprintf(&b, ",%d", s.line+1)
+			continue
+		case i > 0:
+			b.WriteString(", ")
+		}
+		b.WriteString(w.position(s.uri, s.line))
+	}
+	return b.String()
+}
+
+// marks describes everything about a call except a plain, direct one.
+func (w *callWalker) marks(m callManner, callee *callNode) []string {
+	var marks []string
+	switch m.kind {
+	case passedValue:
+		marks = append(marks, "passed as a value")
+	case variableUse:
+		marks = append(marks, "uses the variable")
+	case dynamicCall:
+		marks = append(marks, "function value, target unknown")
+	case implementation:
+		marks = append(marks, "implementation")
+	}
+	if m.via != nil {
+		w.usedIface[m.via.key] = m.via
+		marks = append(marks, "through interface "+m.via.name)
+	} else if callee.iface && m.kind != implementation {
+		w.usedIface[callee.key] = callee
+		marks = append(marks, "interface call")
+	}
+	if m.note != "" {
+		marks = append(marks, m.note)
+	}
+	return marks
+}
+
+func bracket(marks []string) string {
+	if len(marks) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(marks, "; ") + "]"
+}
+
+// A treeNode is one line of the answer.
+type treeNode struct {
+	edge     callEdge
+	parent   *treeNode
+	children []*treeNode
+	marks    []string
+	cut      int // children that are not listed
+	outside  []string
+	depth    int
+}
+
+// tree prints the callers or callees of a function to the given depth.
+func (w *callWalker) tree(ctx context.Context, n *callNode, down bool, depth int) (string, error) {
+	expand, title, others := w.callers, "Callers", "callers"
+	if down {
+		expand, title, others = w.callees, "Callees", "callees"
+	}
+	root := &treeNode{edge: callEdge{node: n}}
+	queue := []*treeNode{root}
+	expanded := make(map[callKey]bool)
+	size, stopped := 0, ""
+	// waiting counts the functions that a limit leaves unexpanded.
+	waiting := func() int {
+		count := 1
+		for _, t := range queue {
+			if t.depth < depth && !t.edge.node.dynamic {
+				count++
+			}
+		}
+		return count
+	}
+	// Expand level by level, so that a limit cuts the far end of the tree.
+	for len(queue) > 0 {
+		t := queue[0]
+		queue = queue[1:]
+		node := t.edge.node
+		if node.dynamic {
+			continue
+		}
+		recursive := false
+		for p := t.parent; p != nil; p = p.parent {
+			recursive = recursive || p.edge.node.key == node.key
+		}
+		if recursive {
+			t.marks = append(t.marks, "recursive")
+			continue
+		}
+		if t.depth >= depth || !down && node.entry {
+			continue
+		}
+		if expanded[node.key] {
+			t.marks = append(t.marks, "repeated, see its other entry")
+			continue
+		}
+		if size >= callsMaxTree {
+			stopped = fmt.Sprintf("Cut after %d functions, %d more were not expanded.", size, waiting())
+			break
+		}
+		c, err := expand(ctx, node)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				stopped = fmt.Sprintf("Cut after %v, %d more functions were not expanded.", callsTimeout, waiting())
+				break
+			}
+			return "", err
+		}
+		expanded[node.key] = true
+		if c.note != "" {
+			t.marks = append(t.marks, c.note)
+		} else if len(c.edges) == 0 && !down {
+			t.marks = append(t.marks, "no callers")
+		}
+		t.outside = c.outside
+		for _, e := range c.edges {
+			if len(t.children) == callsMaxSiblings || size >= callsMaxTree {
+				t.cut = len(c.edges) - len(t.children)
+				break
+			}
+			child := &treeNode{edge: e, parent: t, depth: t.depth + 1}
+			t.children = append(t.children, child)
+			queue = append(queue, child)
+			size++
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s of %s, declared at %s, depth %d.\n", title, n.name, w.position(n.loc.URI, n.loc.Range.Start.Line), depth)
+	w.legend(&b)
+	b.WriteString("\n")
+	var write func(t *treeNode)
+	write = func(t *treeNode) {
+		indent := strings.Repeat("  ", t.depth)
+		for _, child := range t.children {
+			fmt.Fprintf(&b, "%s- %s%s\n", indent, child.edge.node.name, w.suffix(child, down))
+			write(child)
+		}
+		if t.cut > 0 {
+			fmt.Fprintf(&b, "%s- cut, %d more %s\n", indent, t.cut, others)
+		}
+		if len(t.outside) > 0 {
+			fmt.Fprintf(&b, "%s- outside the workspace: %s\n", indent, joinSome(t.outside, 25))
+		}
+	}
+	if n.entry && !down {
+		fmt.Fprintf(&b, "%s is called by the runtime.\n", n.name)
+	} else if len(root.marks) > 0 {
+		fmt.Fprintf(&b, "%s: %s\n", n.name, strings.Join(root.marks, ", "))
+	} else if len(root.children) == 0 && len(root.outside) == 0 {
+		fmt.Fprintf(&b, "No %s.\n", others)
+	}
+	write(root)
+	if stopped != "" {
+		fmt.Fprintf(&b, "\n%s Ask for a function above to continue from there.\n", stopped)
+	}
+	if err := w.footnotes(ctx, &b); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+func (w *callWalker) legend(b *strings.Builder) {
+	fmt.Fprintf(b, "Positions are those of the calls, relative to %s\n", filepath.ToSlash(w.root))
+}
+
+func joinSome(names []string, most int) string {
+	if len(names) <= most {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:most], ", "), len(names)-most)
+}
+
+// suffix prints the calls and the marks of one line of a tree.
+func (w *callWalker) suffix(t *treeNode, down bool) string {
+	n, callee := t.edge.node, t.parent.edge.node
+	if down {
+		callee = n
+	}
+	var calls []string
+	for _, g := range groupSites(t.edge.sites) {
+		calls = append(calls, w.positions(g)+bracket(w.marks(g.callManner, callee)))
+	}
+	text := " " + strings.Join(calls, ", ")
+	marks := t.marks
+	if n.value {
+		marks = append([]string{"package variable"}, marks...)
+	} else if n.entry && n.name != "assembly" {
+		marks = append([]string{"called by the runtime"}, marks...)
+	}
+	return text + bracket(marks)
+}
+
+// footnotes lists the implementations behind the interface calls of an answer.
+func (w *callWalker) footnotes(ctx context.Context, b *strings.Builder) error {
+	ifaces := slices.SortedFunc(maps.Values(w.usedIface), func(x, y *callNode) int { return cmp.Compare(x.name, y.name) })
+	if len(ifaces) > 0 {
+		b.WriteString("\nA call through an interface can run any implementation:\n")
+	}
+	for _, n := range ifaces {
+		impls, count, err := w.implementations(ctx, n)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				b.WriteString("- cut, no time left to list the implementations\n")
+				return nil
+			}
+			return err
+		}
+		names := make([]string, 0, callsMaxImpls)
+		for _, impl := range impls[:min(len(impls), callsMaxImpls)] {
+			name := impl.name
+			if w.files[impl.loc.URI] {
+				name += " " + w.position(impl.loc.URI, impl.loc.Range.Start.Line)
+			}
+			names = append(names, name)
+		}
+		text := strings.Join(names, ", ")
+		if more := count - len(names); more > 0 {
+			text += fmt.Sprintf(" and %d more", more)
+		}
+		fmt.Fprintf(b, "- %s: %s\n", n.name, cmp.Or(text, "none in the loaded packages"))
+	}
+	if w.skippedTests > 0 {
+		fmt.Fprintf(b, "\nReferences in test files left out: %d. Set include_tests to follow them.\n", w.skippedTests)
+	}
+	return nil
+}
+
+// A callCost orders the functions of a search. A call through an interface is
+// less certain than a direct one, so functions that need fewer of them come
+// first, then those with fewer steps.
+type callCost struct{ interfaces, steps int }
+
+func (c callCost) compare(o callCost) int {
+	return cmp.Or(cmp.Compare(c.interfaces, o.interfaces), cmp.Compare(c.steps, o.steps))
+}
+
+type searchItem struct {
+	node *callNode
+	cost callCost
+	seq  int // keeps the order stable
+}
+
+type searchQueue []searchItem
+
+func (q searchQueue) Len() int { return len(q) }
+func (q searchQueue) Less(i, j int) bool {
+	return cmp.Or(q[i].cost.compare(q[j].cost), cmp.Compare(q[i].seq, q[j].seq)) < 0
+}
+func (q searchQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *searchQueue) Push(x any)   { *q = append(*q, x.(searchItem)) }
+func (q *searchQueue) Pop() any {
+	old := *q
+	x := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return x
+}
+
+// A callStep is one call of a path.
+type callStep struct {
+	from, to *callNode
+	sites    []callSite // the most direct ones
+}
+
+// step returns the call of n by the function of e. Direct calls come first if
+// the function also calls through an interface.
+func step(n *callNode, e callEdge) (s callStep, direct bool) {
+	sites := slices.DeleteFunc(slices.Clone(e.sites), func(s callSite) bool { return s.via != nil })
+	if len(sites) == 0 {
+		return callStep{e.node, n, e.sites}, false
+	}
+	return callStep{e.node, n, sites}, true
+}
+
+// route finds the cheapest path from one of starts to target among the callers
+// that the search has seen. The cost of a call must not be negative.
+func (w *callWalker) route(starts []*callNode, target *callNode, cost func(s callStep, direct bool) callCost) []callStep {
+	best := map[callKey]callCost{target.key: {}}
+	next := make(map[callKey]callStep)
+	done := make(map[callKey]bool)
+	queue := searchQueue{{node: target}}
+	seq := 0
+	for queue.Len() > 0 {
+		item := heap.Pop(&queue).(searchItem)
+		n := item.node
+		if done[n.key] {
+			continue
+		}
+		done[n.key] = true
+		if slices.Contains(starts, n) {
+			var path []callStep
+			for n != target {
+				s := next[n.key]
+				path = append(path, s)
+				n = s.to
+			}
+			return path
+		}
+		for _, e := range w.callersOf[n.key].edges {
+			s, direct := step(n, e)
+			c := cost(s, direct)
+			c.interfaces += item.cost.interfaces
+			c.steps += item.cost.steps
+			if old, ok := best[e.node.key]; done[e.node.key] || ok && c.compare(old) >= 0 {
+				continue
+			}
+			best[e.node.key], next[e.node.key] = c, s
+			seq++
+			heap.Push(&queue, searchItem{e.node, c, seq})
+		}
+	}
+	return nil
+}
+
+// explore looks up the callers of target, their callers and so on. It goes on
+// for a while after it finds one of starts, to learn about other paths.
+func (w *callWalker) explore(ctx context.Context, starts []*callNode, target *callNode) (*exploration, error) {
+	x := new(exploration)
+	begin := time.Now()
+	var extra time.Time
+	best := map[callKey]callCost{target.key: {}}
+	done := make(map[callKey]bool)
+	queue := searchQueue{{node: target}}
+	seq := 0
+	for queue.Len() > 0 {
+		item := heap.Pop(&queue).(searchItem)
+		n := item.node
+		if done[n.key] {
+			continue
+		}
+		done[n.key] = true
+		if slices.Contains(starts, n) {
+			if !x.found {
+				x.found = true
+				extra = time.Now().Add(max(callsMinExtra, time.Since(begin)))
+			}
+			continue
+		}
+		if x.searched >= callsMaxSearch || x.found && time.Now().After(extra) {
+			x.waiting = queue.Len() + 1
+			break
+		}
+		c, err := w.callers(ctx, n)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				x.waiting = queue.Len() + 1
+				break
+			}
+			return nil, err
+		}
+		x.searched++
+		if len(c.edges) == 0 {
+			end := n.name + " " + w.position(n.loc.URI, n.loc.Range.Start.Line)
+			if c.note != "" {
+				end += " [" + c.note + "]"
+			}
+			x.ends = append(x.ends, end)
+		}
+		for _, e := range c.edges {
+			to := callCost{item.cost.interfaces, item.cost.steps + 1}
+			if _, direct := step(n, e); !direct {
+				to.interfaces++
+			}
+			if old, ok := best[e.node.key]; done[e.node.key] || ok && to.compare(old) >= 0 {
+				continue
+			}
+			best[e.node.key] = to
+			seq++
+			heap.Push(&queue, searchItem{e.node, to, seq})
+		}
+	}
+	return x, nil
+}
+
+type exploration struct {
+	found    bool
+	searched int      // functions whose callers are known
+	waiting  int      // functions that a limit left out
+	ends     []string // functions without callers
+}
+
+// paths finds call paths from one of starts to target. It walks from the
+// target to its callers, because a function has few callers and can have many
+// callees.
+func (w *callWalker) paths(ctx context.Context, starts []*callNode, target *callNode) (string, error) {
+	if slices.Contains(starts, target) {
+		return "", fmt.Errorf("from and symbol are the same function %s", target.name)
+	}
+	x, err := w.explore(ctx, starts, target)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	from := starts[0].name
+	if !x.found {
+		if x.waiting > 0 {
+			fmt.Fprintf(&b, "No call path from %s to %s found so far. The search was cut after %d functions, %d more were waiting.\n", from, target.name, x.searched, x.waiting)
+			b.WriteString("Try a function between them, or ask for the callers of one of them.\n")
+		} else {
+			fmt.Fprintf(&b, "No call path from %s to %s. %d functions can reach it.\n", from, target.name, x.searched-1)
+		}
+		w.legend(&b)
+		if len(x.ends) > 0 {
+			const most = 12
+			b.WriteString("Functions without a caller where the search ended:\n")
+			for _, end := range x.ends[:min(len(x.ends), most)] {
+				fmt.Fprintf(&b, "- %s\n", end)
+			}
+			if more := len(x.ends) - most; more > 0 {
+				fmt.Fprintf(&b, "- cut, %d more\n", more)
+			}
+		}
+		if err := w.footnotes(ctx, &b); err != nil {
+			return "", err
+		}
+		return b.String(), nil
+	}
+
+	// The first path is the most direct one. The others avoid the calls of
+	// the paths before them, because paths that differ in one call say little
+	// about the ways to reach the target.
+	const (
+		interfaceSteps = 4 // a call through an interface counts as so many steps
+		reuseSteps     = 6 // and a call of an earlier path as so many more
+	)
+	type call struct{ from, to callKey }
+	used := make(map[call]int)
+	var paths [][]callStep
+	for len(paths) < callsMaxPaths {
+		path := w.route(starts, target, func(s callStep, direct bool) callCost {
+			c := callCost{steps: 1}
+			if !direct {
+				c.interfaces = 1
+			}
+			if len(paths) > 0 {
+				c = callCost{steps: 1 + interfaceSteps*c.interfaces + reuseSteps*used[call{s.from.key, s.to.key}]}
+			}
+			return c
+		})
+		isNew := false
+		for _, s := range path {
+			c := call{s.from.key, s.to.key}
+			isNew = isNew || used[c] == 0
+			used[c]++
+		}
+		if !isNew {
+			break
+		}
+		paths = append(paths, path)
+	}
+
+	fmt.Fprintf(&b, "Call paths from %s to %s, declared at %s.\n", from, target.name, w.position(target.loc.URI, target.loc.Range.Start.Line))
+	w.legend(&b)
+	for i, path := range paths {
+		title := "Most direct path"
+		if i > 0 {
+			title = "Another path"
+		}
+		n := path[0].from
+		fmt.Fprintf(&b, "\n%s, %d steps:\n%s, declared at %s\n", title, len(path), n.name, w.position(n.loc.URI, n.loc.Range.Start.Line))
+		for _, s := range path {
+			fmt.Fprintf(&b, "  %s\n", w.action(s.sites, s.to))
+		}
+	}
+	b.WriteString("\nDirect calls are preferred to calls through interfaces.")
+	if len(paths) == callsMaxPaths {
+		b.WriteString(" More paths can exist: set from or symbol to a function between them to see others.")
+	}
+	if x.waiting > 0 {
+		fmt.Fprintf(&b, " The search for other paths was cut after %d functions, %d more were waiting.", x.searched, x.waiting)
+	}
+	b.WriteString("\n")
+	if err := w.footnotes(ctx, &b); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// action describes one step of a path.
+func (w *callWalker) action(sites []callSite, to *callNode) string {
+	groups := groupSites(sites)
+	first := groups[0]
+	text := w.positions(first)
+	switch first.kind {
+	case passedValue:
+		text += " passes " + to.name + " as a value"
+	case variableUse:
+		text += " uses the variable " + to.name
+	default:
+		text += " calls " + to.name
+	}
+	marks := w.marks(first.callManner, to)
+	if first.kind != plainCall {
+		marks = marks[1:] // said above
+	}
+	text += bracket(marks)
+	for _, g := range groups[1:] {
+		text += ", also " + w.positions(g) + bracket(w.marks(g.callManner, to))
+	}
+	return text
+}
