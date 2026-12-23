@@ -10,6 +10,7 @@ module example.com
 go 1.23
 
 //@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"engine.Engine.Process"}`, output=path)
+//@mcptool("go_call_hierarchy", `{"from":"main","symbol":"Engine.Process"}`, output=path)
 //@mcptool("go_call_hierarchy", `{"file":"$WORKDIR/engine/engine.go","symbol":"Engine.Process","depth":3}`, output=callers)
 //@mcptool("go_call_hierarchy", `{"symbol":"example.com/engine.(*Manager).Start","direction":"callees","depth":4}`, output=callees)
 //@mcptool("go_call_hierarchy", `{"symbol":"engine.Engine.Process","depth":1,"include_tests":true}`, output=tests)
@@ -19,7 +20,9 @@ go 1.23
 //@mcptool("go_call_hierarchy", `{"symbol":"web.page.ServeHTTP"}`, output=outside)
 //@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"web.page.ServeHTTP"}`, output=nopath)
 //@mcptool("go_call_hierarchy", `{"symbol":"engine.Missing"}`, output=missing)
-//@mcptool("go_call_hierarchy", `{"symbol":"Process"}`, output=unqualified)
+//@mcptool("go_call_hierarchy", `{"symbol":"Engine.Process","depth":1,"include_tests":true}`, output=tests)
+//@mcptool("go_call_hierarchy", `{"symbol":"Process","depth":1,"include_tests":true}`, output=tests)
+//@mcptool("go_call_hierarchy", `{"symbol":"Start"}`, output=ambiguous)
 //@mcptool("go_call_hierarchy", `{"symbol":"engine.Engine"}`, output=notfunc)
 //@mcptool("go_call_hierarchy", `{"symbol":"main.main"}`, output=main)
 //@mcptool("go_call_hierarchy", `{"from":"engine.TestProcess","symbol":"engine.odd"}`, output=testfunc)
@@ -262,9 +265,12 @@ Positions are those of the calls, relative to $WORKDIR
 Functions without a caller where the search ended:
 - web.page.ServeHTTP web/web.go:7 [implements http.Handler.ServeHTTP, code outside the workspace can call it]
 -- @missing --
-no function or method engine.Missing in the workspace
--- @unqualified --
-"Process" has no package. Write it as package.Function or package.Type.Method, or set file
+no function or method engine.Missing in the workspace. Write it as package.Function or package.Type.Method, or set file
+-- @ambiguous --
+Start is ambiguous. Qualify it with the package path, or set file:
+- engine.Processor.Start engine/engine.go:6
+- (*engine.Manager).Start engine/engine.go:18
+- (*engine.queue).Start engine/engine.go:31
 -- @notfunc --
 engine.Engine is not a function or method. Use go_symbol_references for other symbols
 -- @main --

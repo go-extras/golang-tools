@@ -25,6 +25,7 @@ import (
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/cache/symbols"
 	"golang.org/x/tools/gopls/internal/golang"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
@@ -42,16 +43,16 @@ const (
 	callsMaxImpls     = 6                // implementations named for an interface method
 	callsMaxPackages  = 64               // type-checked packages kept in memory
 	callsMaxOutside   = 3                // interfaces of other modules followed to their calls
-	callsMinExtra     = 4 * time.Second  // to look for more paths after the first
+	callsExtra        = 5 * time.Second  // to look for more paths after the first
 	callsTimeout      = 18 * time.Second // of a search
 )
 
 type callHierarchyParams struct {
-	Symbol       string `json:"symbol" jsonschema:"the function or method, such as Foo, T.Method or lib.T.Method. Without file, qualify it with its package name or path, such as main.main or example.com/lib.T.Method"`
+	Symbol       string `json:"symbol" jsonschema:"the function or method, such as Foo, T.Method or lib.T.Method. Without file, qualify it with its package name or path, such as main.main or example.com/lib.T.Method, unless the name is unique"`
 	File         string `json:"file,omitempty" jsonschema:"the absolute path to a file that declares or uses the symbol. Omit it for a package-qualified symbol"`
 	Direction    string `json:"direction,omitempty" jsonschema:"callers (default) or callees"`
 	Depth        int    `json:"depth,omitempty" jsonschema:"the number of levels, 1 to 8 (default 2)"`
-	From         string `json:"from,omitempty" jsonschema:"find the shortest call paths from this function to symbol, for example main.main. Direction and depth do not apply"`
+	From         string `json:"from,omitempty" jsonschema:"find call paths from this function to symbol, for example main.main. Direction and depth do not apply"`
 	FromFile     string `json:"from_file,omitempty" jsonschema:"the absolute path to a file that declares or uses from"`
 	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"also follow calls in _test.go files"`
 }
@@ -97,7 +98,7 @@ func (h *handler) callHierarchyHandler(ctx context.Context, req *mcp.CallToolReq
 		return nil, nil, err
 	}
 	if len(targets) > 1 {
-		return nil, nil, fmt.Errorf("%q is ambiguous. Qualify it with the package path, or set file:\n%s", params.Symbol, w.declarations(targets))
+		return nil, nil, w.ambiguous(params.Symbol, targets)
 	}
 	var starts []*callNode
 	if params.From != "" {
@@ -240,8 +241,8 @@ func newCallWalker(ctx context.Context, snapshot *cache.Snapshot, tests bool) (*
 	return w, nil
 }
 
-// resolve finds the functions that a request names. Only a package-qualified
-// symbol without a file can stand for more than one.
+// resolve finds the functions that a request names. A package-qualified symbol
+// without a file can stand for more than one, such as main.main.
 func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callNode, error) {
 	symbol = plainReceiver(strings.TrimSpace(symbol))
 	if path != "" {
@@ -273,52 +274,93 @@ func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callN
 		return []*callNode{n}, nil
 	}
 
-	if !strings.Contains(symbol, ".") {
-		return nil, fmt.Errorf("%q has no package. Write it as package.Function or package.Type.Method, or set file", symbol)
+	ids := make([]metadata.PackageID, len(w.packages))
+	for i, mp := range w.packages {
+		ids[i] = mp.ID
+	}
+	index, err := w.snapshot.Symbols(ctx, ids...)
+	if err != nil {
+		return nil, err
 	}
 	var found []*callNode
-	var known, other bool
-	for _, mp := range w.packages {
-		file := mp.CompiledGoFiles[0]
-		if mp.ForTest != "" {
-			// Look at a test variant only for symbols of its test files.
-			i := slices.IndexFunc(mp.CompiledGoFiles, isTestFile)
-			if i < 0 || len(found) > 0 {
-				continue
-			}
-			file = mp.CompiledGoFiles[i]
-		}
-		name, ok := cutPackage(mp, symbol)
-		if !ok {
-			continue
-		}
-		known = true
-		loc, err := symbolLocation(ctx, w.snapshot, file, name)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			continue
-		}
+	other := false // the symbol is not a function
+	add := func(loc protocol.Location) error {
 		n, err := w.nodeAt(ctx, loc)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if n == nil || n.value {
 			other = true
 		} else if !slices.Contains(found, n) {
 			found = append(found, n)
 		}
+		return nil
 	}
-	switch {
-	case len(found) > 0:
+	// declared adds the symbols of a package that match.
+	declared := func(pkg *symbols.Package, match func(name string) bool) (bool, error) {
+		any := false
+		for i, list := range pkg.Symbols {
+			for _, sym := range list {
+				if match(sym.Name) {
+					any = true
+					if err := add(pkg.Files[i].Location(sym.Range)); err != nil {
+						return any, err
+					}
+				}
+			}
+		}
+		return any, nil
+	}
+	for i, mp := range w.packages {
+		name, ok := cutPackage(mp, symbol)
+		if !ok {
+			continue
+		}
+		any, err := declared(index[i], func(s string) bool { return s == name })
+		if err != nil {
+			return nil, err
+		}
+		if !any && mp.ForTest == "" && strings.Contains(name, ".") {
+			// The method can come from an embedded type.
+			if loc, err := symbolLocation(ctx, w.snapshot, mp.CompiledGoFiles[0], name); err == nil {
+				if err := add(loc); err != nil {
+					return nil, err
+				}
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+	}
+	if len(found) > 0 {
 		return found, nil
-	case other:
-		return nil, notFunction(symbol)
-	case known:
-		return nil, fmt.Errorf("no function or method %s in the workspace", symbol)
 	}
-	return nil, fmt.Errorf("no package in the workspace matches %q. Use the package name or its import path, or set file", symbol)
+	if other {
+		return nil, notFunction(symbol)
+	}
+	// The package can be missing. Accept the name if it is the only one.
+	for i := range w.packages {
+		if _, err := declared(index[i], func(s string) bool { return s == symbol || strings.HasSuffix(s, "."+symbol) }); err != nil {
+			return nil, err
+		}
+	}
+	if len(found) == 0 {
+		return nil, fmt.Errorf("no function or method %s in the workspace. Write it as package.Function or package.Type.Method, or set file", symbol)
+	}
+	if len(found) == 1 || !slices.ContainsFunc(found, func(n *callNode) bool { return !n.entry }) {
+		return found, nil // the entry points are for a request with from=main
+	}
+	return nil, w.ambiguous(symbol, found)
+}
+
+func (w *callWalker) ambiguous(symbol string, nodes []*callNode) error {
+	var b strings.Builder
+	for _, n := range nodes[:min(len(nodes), callsMaxSiblings)] {
+		fmt.Fprintf(&b, "\n- %s %s", n.name, w.position(n.loc.URI, n.loc.Range.Start.Line))
+	}
+	if more := len(nodes) - callsMaxSiblings; more > 0 {
+		fmt.Fprintf(&b, "\n- cut, %d more", more)
+	}
+	return fmt.Errorf("%s is ambiguous. Qualify it with the package path, or set file:%s", symbol, b.String())
 }
 
 func notFunction(symbol string) error {
@@ -342,14 +384,6 @@ func cutPackage(mp *metadata.Package, symbol string) (string, bool) {
 		}
 		path = rest
 	}
-}
-
-func (w *callWalker) declarations(nodes []*callNode) string {
-	var b strings.Builder
-	for _, n := range nodes {
-		fmt.Fprintf(&b, "%s %s\n", n.name, w.position(n.loc.URI, n.loc.Range.Start.Line))
-	}
-	return b.String()
 }
 
 func (w *callWalker) position(uri protocol.DocumentURI, line uint32) string {
@@ -1218,7 +1252,6 @@ func (w *callWalker) route(starts []*callNode, target *callNode, cost func(s cal
 // for a while after it finds one of starts, to learn about other paths.
 func (w *callWalker) explore(ctx context.Context, starts []*callNode, target *callNode) (*exploration, error) {
 	x := new(exploration)
-	begin := time.Now()
 	var extra time.Time
 	best := map[callKey]callCost{target.key: {}}
 	done := make(map[callKey]bool)
@@ -1234,7 +1267,7 @@ func (w *callWalker) explore(ctx context.Context, starts []*callNode, target *ca
 		if slices.Contains(starts, n) {
 			if !x.found {
 				x.found = true
-				extra = time.Now().Add(max(callsMinExtra, time.Since(begin)))
+				extra = time.Now().Add(callsExtra)
 			}
 			continue
 		}

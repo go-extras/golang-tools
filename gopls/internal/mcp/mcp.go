@@ -371,7 +371,7 @@ func addToolByName(mcpServer *mcp.Server, h handler, name string) {
 			Description: `Follows calls between Go functions: callers, callees, or the path between two functions.
 
 To find how one function reaches another, set "from": {"symbol": "lib.Engine.Process",
-"from": "main.main"} returns the shortest call paths in one request.
+"from": "main.main"} returns the most direct call path and up to two others in one request.
 
 To see who calls a function, pass {"symbol": "lib.T.Method"}. For the functions that
 it calls, add "direction": "callees". The answer is a tree with the position of each call.
