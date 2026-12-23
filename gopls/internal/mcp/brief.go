@@ -256,7 +256,10 @@ func briefLine(content string, line int) string {
 		content = rest
 	}
 	text, _, _ := strings.Cut(content, "\n")
-	text = strings.TrimSpace(text)
+	return shorten(strings.TrimSpace(text))
+}
+
+func shorten(text string) string {
 	if len(text) <= briefMaxLine {
 		return text
 	}

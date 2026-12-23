@@ -1,0 +1,278 @@
+This test exercises the "go_call_hierarchy" MCP tool with functions that are
+passed on as values, with conditions around calls, and with the through and
+avoid filters.
+
+-- flags --
+-mcp
+-ignore_extra_diags
+
+-- go.mod --
+module example.com
+
+go 1.23
+
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"main.handle"}`, output=argument)
+//@mcptool("go_call_hierarchy", `{"symbol":"queue.Open","direction":"callees","depth":3}`, output=values)
+//@mcptool("go_call_hierarchy", `{"symbol":"queue.Server.Run","direction":"callees","depth":3}`, output=fields)
+//@mcptool("go_call_hierarchy", `{"symbol":"queue.Unused","direction":"callees"}`, output=unknown)
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"rewrite.V6.Apply"}`, output=rivals)
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"rewrite.V6.Apply","avoid":["V4","live"]}`, output=avoid)
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"rewrite.V6.Apply","through":["main.live"],"avoid":["V4"]}`, output=through)
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"rewrite.V6.Apply","through":["example.com/queue"]}`, output=nothrough)
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"rewrite.V6.Apply","avoid":["V6"]}`, output=itself)
+//@mcptool("go_call_hierarchy", `{"symbol":"rewrite.V6.Apply","avoid":["V4"]}`, output=nofrom)
+
+-- main.go --
+package main
+
+import (
+	"os"
+
+	"example.com/queue"
+	"example.com/rewrite"
+)
+
+func main() {
+	if len(os.Args) > 1 {
+		replay(6)
+		return
+	}
+	s := queue.Server{OnError: report}
+	s.OnClose = func() { report(nil) }
+	s.Run()
+	live()
+}
+
+func live() {
+	queue.Open(handle)
+	replay(4)
+}
+
+func handle(packet string) error {
+	switch len(packet) {
+	case 0:
+		return nil
+	case 4, 6:
+		replay(len(packet))
+	}
+	return nil
+}
+
+func replay(version int) {
+	if version == 4 {
+		new(rewrite.V4).Rewrite()
+	} else {
+		new(rewrite.V6).Rewrite()
+	}
+}
+
+func report(err error) {}
+
+-- queue/queue.go --
+package queue
+
+type Handler func(string) error
+
+func Open(onPacket func(string) error) {
+	if onPacket == nil {
+		return
+	}
+	register(onPacket)
+}
+
+func register(f Handler) {
+	loop(func(packet string) {
+		if packet == "" {
+			return
+		}
+		if err := f(packet); err != nil {
+			panic(err)
+		}
+	})
+}
+
+func loop(next func(string)) {
+	for _, packet := range []string{"", "four"} {
+		next(packet)
+	}
+}
+
+type Server struct {
+	OnError func(error)
+	OnClose func()
+}
+
+func (s *Server) Run() {
+	fail := s.OnError
+	fail(nil)
+	s.OnClose()
+}
+
+func Unused(f func()) { f() }
+
+-- rewrite/rewrite.go --
+package rewrite
+
+type family interface{ Apply() }
+
+type V4 struct{}
+
+func (v *V4) Rewrite() { process(v) }
+func (v *V4) Apply()   {}
+
+type V6 struct{}
+
+func (v *V6) Rewrite() { process(v) }
+func (v *V6) Apply()   {}
+
+func process(f family) { f.Apply() }
+
+-- @argument --
+Call paths from main.main to main.handle, declared at main.go:26.
+Positions are those of the calls, relative to $WORKDIR
+Below a call are its source line and the conditions around it.
+
+Most direct path, 2 steps:
+main.main, declared at main.go:10
+  main.go:18 calls main.live
+      live()
+      not if: len(os.Args) > 1
+  main.go:22 passes main.handle to queue.Open
+      queue.Open(handle)
+      queue/queue.go:9 queue.Open passes it to queue.register
+      queue/queue.go:17 queue.register calls it, in a function literal for queue.loop
+      queue/queue.go:25 queue.loop calls the literal
+
+Direct calls are preferred to calls through interfaces.
+-- @values --
+Callees of queue.Open, declared at queue/queue.go:5, depth 3.
+Positions are those of the calls, relative to $WORKDIR
+
+- queue.register queue/queue.go:9
+  - queue.loop queue/queue.go:13
+    - next queue/queue.go:25 [function value]
+  - f queue/queue.go:17 [function value]
+    - main.handle main.go:22 [possible function]
+
+A function value can be any function that the program passes for it:
+- next in queue.loop: function literal in queue.register queue/queue.go:13
+-- @fields --
+Callees of (*queue.Server).Run, declared at queue/queue.go:34, depth 3.
+Positions are those of the calls, relative to $WORKDIR
+
+- fail queue/queue.go:36 [function value]
+  - main.report main.go:15 [possible function]
+- s.OnClose queue/queue.go:37 [function value]
+  - function literal in main.main main.go:16 [possible function]
+    - main.report main.go:16 [in a function literal]
+-- @unknown --
+Callees of queue.Unused, declared at queue/queue.go:40, depth 2.
+Positions are those of the calls, relative to $WORKDIR
+
+- f queue/queue.go:40 [function value] [target unknown]
+-- @rivals --
+Call paths from main.main to (*rewrite.V6).Apply, declared at rewrite/rewrite.go:13.
+Positions are those of the calls, relative to $WORKDIR
+Below a call are its source line and the conditions around it.
+
+Most direct path, 4 steps:
+main.main, declared at main.go:10
+  main.go:12 calls main.replay
+      replay(6)
+      if: len(os.Args) > 1
+  main.go:40 calls (*rewrite.V6).Rewrite
+      new(rewrite.V6).Rewrite()
+      not if: version == 4
+  rewrite/rewrite.go:12 calls rewrite.process
+      func (v *V6) Rewrite() { process(v) }
+  rewrite/rewrite.go:15 calls (*rewrite.V6).Apply [through interface rewrite.family.Apply]
+      func process(f family) { f.Apply() }
+
+Another path, 5 steps:
+(Perhaps impossible: it goes through (*rewrite.V4).Rewrite, but rewrite.V4 has its own Apply.)
+main.main, declared at main.go:10
+  main.go:18 calls main.live
+      live()
+      not if: len(os.Args) > 1
+  main.go:23 calls main.replay
+      replay(4)
+  main.go:38 calls (*rewrite.V4).Rewrite
+      new(rewrite.V4).Rewrite()
+      if: version == 4
+  rewrite/rewrite.go:7 calls rewrite.process
+      func (v *V4) Rewrite() { process(v) }
+  rewrite/rewrite.go:15 calls (*rewrite.V6).Apply [through interface rewrite.family.Apply]
+
+Direct calls are preferred to calls through interfaces.
+
+A call through an interface can run any implementation:
+- rewrite.family.Apply: (*rewrite.V4).Apply rewrite/rewrite.go:8, (*rewrite.V6).Apply rewrite/rewrite.go:13
+-- @avoid --
+Call paths from main.main to (*rewrite.V6).Apply without V4 and live, declared at rewrite/rewrite.go:13.
+Positions are those of the calls, relative to $WORKDIR
+Below a call are its source line and the conditions around it.
+
+Most direct path, 4 steps:
+main.main, declared at main.go:10
+  main.go:12 calls main.replay
+      replay(6)
+      if: len(os.Args) > 1
+  main.go:40 calls (*rewrite.V6).Rewrite
+      new(rewrite.V6).Rewrite()
+      not if: version == 4
+  rewrite/rewrite.go:12 calls rewrite.process
+      func (v *V6) Rewrite() { process(v) }
+  rewrite/rewrite.go:15 calls (*rewrite.V6).Apply [through interface rewrite.family.Apply]
+      func process(f family) { f.Apply() }
+
+Direct calls are preferred to calls through interfaces.
+
+A call through an interface can run any implementation:
+- rewrite.family.Apply: (*rewrite.V4).Apply rewrite/rewrite.go:8, (*rewrite.V6).Apply rewrite/rewrite.go:13
+-- @through --
+Call paths from main.main to (*rewrite.V6).Apply through main.live without V4, declared at rewrite/rewrite.go:13.
+Positions are those of the calls, relative to $WORKDIR
+Below a call are its source line and the conditions around it.
+
+Most direct path, 5 steps:
+main.main, declared at main.go:10
+  main.go:18 calls main.live
+      live()
+      not if: len(os.Args) > 1
+  main.go:23 calls main.replay
+      replay(4)
+  main.go:40 calls (*rewrite.V6).Rewrite
+      new(rewrite.V6).Rewrite()
+      not if: version == 4
+  rewrite/rewrite.go:12 calls rewrite.process
+      func (v *V6) Rewrite() { process(v) }
+  rewrite/rewrite.go:15 calls (*rewrite.V6).Apply [through interface rewrite.family.Apply]
+      func process(f family) { f.Apply() }
+
+Another path, 6 steps:
+main.main, declared at main.go:10
+  main.go:18 calls main.live
+  main.go:22 passes main.handle to queue.Open
+      queue.Open(handle)
+      queue/queue.go:9 queue.Open passes it to queue.register
+      queue/queue.go:17 queue.register calls it, in a function literal for queue.loop
+      queue/queue.go:25 queue.loop calls the literal
+  main.go:31 calls main.replay
+      replay(len(packet))
+      if: case 4, 6 of len(packet)
+  main.go:40 calls (*rewrite.V6).Rewrite
+  rewrite/rewrite.go:12 calls rewrite.process
+  rewrite/rewrite.go:15 calls (*rewrite.V6).Apply [through interface rewrite.family.Apply]
+
+Direct calls are preferred to calls through interfaces.
+
+A call through an interface can run any implementation:
+- rewrite.family.Apply: (*rewrite.V4).Apply rewrite/rewrite.go:8, (*rewrite.V6).Apply rewrite/rewrite.go:13
+-- @nothrough --
+No call path from main.main to (*rewrite.V6).Apply through example.com/queue. 6 functions can reach it.
+No function that can reach it matches example.com/queue. A function that only hands on a callback is not a part of a path.
+Positions are those of the calls, relative to $WORKDIR
+-- @itself --
+avoid excludes (*rewrite.V6).Apply itself
+-- @nofrom --
+through and avoid select call paths, so they need from
