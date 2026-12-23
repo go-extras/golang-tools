@@ -1,0 +1,351 @@
+This test exercises the "go_call_hierarchy" MCP tool.
+
+-- flags --
+-mcp
+-ignore_extra_diags
+
+-- go.mod --
+module example.com
+
+go 1.23
+
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"engine.Engine.Process"}`, output=path)
+//@mcptool("go_call_hierarchy", `{"from":"main","symbol":"Engine.Process"}`, output=path)
+//@mcptool("go_call_hierarchy", `{"file":"$WORKDIR/engine/engine.go","symbol":"Engine.Process","depth":3}`, output=callers)
+//@mcptool("go_call_hierarchy", `{"symbol":"example.com/engine.(*Manager).Start","direction":"callees","depth":4}`, output=callees)
+//@mcptool("go_call_hierarchy", `{"symbol":"engine.Engine.Process","depth":1,"include_tests":true}`, output=tests)
+//@mcptool("go_call_hierarchy", `{"symbol":"engine.even"}`, output=cycle)
+//@mcptool("go_call_hierarchy", `{"file":"$WORKDIR/web/web.go","symbol":"engine.even"}`, output=cycle)
+//@mcptool("go_call_hierarchy", `{"symbol":"engine.setup"}`, output=variable)
+//@mcptool("go_call_hierarchy", `{"symbol":"web.page.ServeHTTP"}`, output=outside)
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"web.page.ServeHTTP"}`, output=nopath)
+//@mcptool("go_call_hierarchy", `{"symbol":"engine.Missing"}`, output=missing)
+//@mcptool("go_call_hierarchy", `{"symbol":"Engine.Process","depth":1,"include_tests":true}`, output=tests)
+//@mcptool("go_call_hierarchy", `{"symbol":"Process","depth":1,"include_tests":true}`, output=tests)
+//@mcptool("go_call_hierarchy", `{"symbol":"Start"}`, output=ambiguous)
+//@mcptool("go_call_hierarchy", `{"symbol":"engine.Engine"}`, output=notfunc)
+//@mcptool("go_call_hierarchy", `{"symbol":"main.main"}`, output=main)
+//@mcptool("go_call_hierarchy", `{"from":"engine.TestProcess","symbol":"engine.odd"}`, output=testfunc)
+//@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"engine.queue.Start"}`, output=iface)
+//@mcptool("go_call_hierarchy", `{"symbol":"many.target","depth":1}`, output=cut)
+
+-- main.go --
+package main
+
+import (
+	"example.com/cli"
+	"example.com/engine"
+)
+
+func main() {
+	cmd := newCommand()
+	cmd.Execute()
+	replay()
+}
+
+func replay() { new(engine.Engine).Process("replay") }
+
+func newCommand() *cli.Command {
+	return &cli.Command{RunE: run}
+}
+
+func run() error {
+	m := engine.NewManager()
+	return m.Start()
+}
+
+-- cli/cli.go --
+package cli
+
+type Command struct {
+	RunE func() error
+}
+
+func (c *Command) Execute() error { return c.RunE() }
+
+-- engine/engine.go --
+package engine
+
+import "strings"
+
+type Processor interface {
+	Start(handler func(string)) error
+}
+
+type Manager struct {
+	processor Processor
+	engine    *Engine
+}
+
+func NewManager() *Manager {
+	return &Manager{processor: &queue{}, engine: &Engine{}}
+}
+
+func (m *Manager) Start() error {
+	return m.processor.Start(m.handle)
+}
+
+func (m *Manager) handle(packet string) {
+	go func() {
+		m.engine.Process(packet)
+	}()
+	defer m.engine.Process("last")
+}
+
+type queue struct{}
+
+func (q *queue) Start(handler func(string)) error {
+	handler(strings.ToUpper("packet"))
+	return nil
+}
+
+type Engine struct{}
+
+func (e *Engine) Process(packet string) {
+	even(len(packet))
+}
+
+func even(n int) bool { return n == 0 || odd(n-1) }
+
+func odd(n int) bool { return n != 0 && even(n-1) }
+
+var ready = setup()
+
+func setup() bool { return true }
+
+func Ready() bool { return ready }
+
+-- engine/engine_test.go --
+package engine
+
+import "testing"
+
+func TestProcess(t *testing.T) {
+	new(Engine).Process("test")
+}
+
+-- web/web.go --
+package web
+
+import "net/http"
+
+type page struct{}
+
+func (page) ServeHTTP(w http.ResponseWriter, r *http.Request) {}
+
+func Handler() http.Handler { return page{} }
+
+-- many/many.go --
+package many
+
+func target() {}
+
+func caller01() { target() }
+func caller02() { target() }
+func caller03() { target() }
+func caller04() { target() }
+func caller05() { target() }
+func caller06() { target() }
+func caller07() { target() }
+func caller08() { target() }
+func caller09() { target() }
+func caller10() { target() }
+func caller11() { target() }
+func caller12() { target() }
+func caller13() { target() }
+func caller14() { target() }
+func caller15() { target() }
+func caller16() { target() }
+func caller17() { target() }
+func caller18() { target() }
+func caller19() { target() }
+func caller20() { target() }
+func caller21() { target() }
+func caller22() { target() }
+func caller23() { target() }
+func caller24() { target() }
+func caller25() { target() }
+func caller26() { target() }
+func caller27() { target() }
+func caller28() { target() }
+func caller29() { target() }
+func caller30() { target() }
+func caller31() { target() }
+func caller32() { target() }
+func caller33() { target() }
+func caller34() { target() }
+func caller35() { target() }
+func caller36() { target() }
+func caller37() { target() }
+func caller38() { target() }
+func caller39() { target() }
+func caller40() { target() }
+func caller41() { target() }
+func caller42() { target() }
+func caller43() { target() }
+
+-- @path --
+Call paths from main.main to (*engine.Engine).Process, declared at engine/engine.go:38.
+Positions are those of the calls, relative to $WORKDIR
+
+Most direct path, 2 steps:
+main.main, declared at main.go:8
+  main.go:11 calls main.replay
+  main.go:14 calls (*engine.Engine).Process
+
+Another path, 5 steps:
+main.main, declared at main.go:8
+  main.go:9 calls main.newCommand
+  main.go:17 passes main.run as a value
+  main.go:22 calls (*engine.Manager).Start
+  engine/engine.go:19 passes (*engine.Manager).handle as a value
+  engine/engine.go:24 calls (*engine.Engine).Process [in a goroutine], also engine/engine.go:26 [defer]
+
+Direct calls are preferred to calls through interfaces.
+
+References in test files left out: 1. Set include_tests to follow them.
+-- @callers --
+Callers of (*engine.Engine).Process, declared at engine/engine.go:38, depth 3.
+Positions are those of the calls, relative to $WORKDIR
+
+- (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
+  - (*engine.Manager).Start engine/engine.go:19 [passed as a value]
+    - main.run main.go:22
+- main.replay main.go:14
+  - main.main main.go:11 [called by the runtime]
+
+References in test files left out: 1. Set include_tests to follow them.
+-- @callees --
+Callees of (*engine.Manager).Start, declared at engine/engine.go:18, depth 4.
+Positions are those of the calls, relative to $WORKDIR
+
+- engine.Processor.Start engine/engine.go:19 [interface call]
+  - (*engine.queue).Start engine/engine.go:31 [implementation]
+    - handler engine/engine.go:32 [function value, target unknown]
+    - outside the workspace: strings.ToUpper
+- (*engine.Manager).handle engine/engine.go:19 [passed as a value]
+  - (*engine.Engine).Process engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
+    - engine.even engine/engine.go:39
+      - engine.odd engine/engine.go:42
+
+A call through an interface can run any implementation:
+- engine.Processor.Start: (*engine.queue).Start engine/engine.go:31
+-- @tests --
+Callers of (*engine.Engine).Process, declared at engine/engine.go:38, depth 1.
+Positions are those of the calls, relative to $WORKDIR
+
+- (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
+- engine.TestProcess engine/engine_test.go:6
+- main.replay main.go:14
+-- @cycle --
+Callers of engine.even, declared at engine/engine.go:42, depth 2.
+Positions are those of the calls, relative to $WORKDIR
+
+- (*engine.Engine).Process engine/engine.go:39
+  - (*engine.Manager).handle engine/engine.go:24 [in a goroutine], engine/engine.go:26 [defer]
+  - main.replay main.go:14
+- engine.odd engine/engine.go:44
+  - engine.even engine/engine.go:42 [recursive]
+
+References in test files left out: 1. Set include_tests to follow them.
+-- @variable --
+Callers of engine.setup, declared at engine/engine.go:48, depth 2.
+Positions are those of the calls, relative to $WORKDIR
+
+- engine.ready engine/engine.go:46 [package variable]
+  - engine.Ready engine/engine.go:50 [uses the variable]
+-- @outside --
+Callers of web.page.ServeHTTP, declared at web/web.go:7, depth 2.
+Positions are those of the calls, relative to $WORKDIR
+
+web.page.ServeHTTP: implements http.Handler.ServeHTTP, code outside the workspace can call it
+-- @nopath --
+No call path from main.main to web.page.ServeHTTP. 0 functions can reach it.
+Positions are those of the calls, relative to $WORKDIR
+Functions without a caller where the search ended:
+- web.page.ServeHTTP web/web.go:7 [implements http.Handler.ServeHTTP, code outside the workspace can call it]
+-- @missing --
+no function or method engine.Missing in the workspace. Write it as package.Function or package.Type.Method, or set file
+-- @ambiguous --
+Start is ambiguous. Qualify it with the package path, or set file:
+- engine.Processor.Start engine/engine.go:6
+- (*engine.Manager).Start engine/engine.go:18
+- (*engine.queue).Start engine/engine.go:31
+-- @notfunc --
+engine.Engine is not a function or method. Use go_symbol_references for other symbols
+-- @main --
+Callers of main.main, declared at main.go:8, depth 2.
+Positions are those of the calls, relative to $WORKDIR
+
+main.main is called by the runtime.
+-- @testfunc --
+Call paths from engine.TestProcess to engine.odd, declared at engine/engine.go:44.
+Positions are those of the calls, relative to $WORKDIR
+
+Most direct path, 3 steps:
+engine.TestProcess, declared at engine/engine_test.go:5
+  engine/engine_test.go:6 calls (*engine.Engine).Process
+  engine/engine.go:39 calls engine.even
+  engine/engine.go:42 calls engine.odd
+
+Direct calls are preferred to calls through interfaces.
+-- @iface --
+Call paths from main.main to (*engine.queue).Start, declared at engine/engine.go:31.
+Positions are those of the calls, relative to $WORKDIR
+
+Most direct path, 4 steps:
+main.main, declared at main.go:8
+  main.go:9 calls main.newCommand
+  main.go:17 passes main.run as a value
+  main.go:22 calls (*engine.Manager).Start
+  engine/engine.go:19 calls (*engine.queue).Start [through interface engine.Processor.Start]
+
+Direct calls are preferred to calls through interfaces.
+
+A call through an interface can run any implementation:
+- engine.Processor.Start: (*engine.queue).Start engine/engine.go:31
+-- @cut --
+Callers of many.target, declared at many/many.go:3, depth 1.
+Positions are those of the calls, relative to $WORKDIR
+
+- many.caller01 many/many.go:5
+- many.caller02 many/many.go:6
+- many.caller03 many/many.go:7
+- many.caller04 many/many.go:8
+- many.caller05 many/many.go:9
+- many.caller06 many/many.go:10
+- many.caller07 many/many.go:11
+- many.caller08 many/many.go:12
+- many.caller09 many/many.go:13
+- many.caller10 many/many.go:14
+- many.caller11 many/many.go:15
+- many.caller12 many/many.go:16
+- many.caller13 many/many.go:17
+- many.caller14 many/many.go:18
+- many.caller15 many/many.go:19
+- many.caller16 many/many.go:20
+- many.caller17 many/many.go:21
+- many.caller18 many/many.go:22
+- many.caller19 many/many.go:23
+- many.caller20 many/many.go:24
+- many.caller21 many/many.go:25
+- many.caller22 many/many.go:26
+- many.caller23 many/many.go:27
+- many.caller24 many/many.go:28
+- many.caller25 many/many.go:29
+- many.caller26 many/many.go:30
+- many.caller27 many/many.go:31
+- many.caller28 many/many.go:32
+- many.caller29 many/many.go:33
+- many.caller30 many/many.go:34
+- many.caller31 many/many.go:35
+- many.caller32 many/many.go:36
+- many.caller33 many/many.go:37
+- many.caller34 many/many.go:38
+- many.caller35 many/many.go:39
+- many.caller36 many/many.go:40
+- many.caller37 many/many.go:41
+- many.caller38 many/many.go:42
+- many.caller39 many/many.go:43
+- many.caller40 many/many.go:44
+- cut, 3 more callers
