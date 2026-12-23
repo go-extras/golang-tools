@@ -230,7 +230,10 @@ func (w *callWalker) references(ctx context.Context, loc protocol.Location) ([]v
 		if err != nil {
 			return nil, err
 		}
-		if _, isIdent := site.cur.Node().(*ast.Ident); ok && isIdent {
+		if !ok {
+			continue
+		}
+		if _, ok := site.cur.Node().(*ast.Ident); ok {
 			sites = append(sites, site)
 		}
 	}

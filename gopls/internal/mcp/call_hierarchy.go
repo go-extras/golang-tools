@@ -816,8 +816,11 @@ func (w *callWalker) callees(ctx context.Context, n *callNode) (calls, error) {
 		return c, err
 	}
 	decl, ok := f.pgf.Cursor().FindByPos(start, end)
+	if !ok {
+		return c, nil
+	}
 	if !n.literal {
-		if !ok || decl.ParentEdgeKind() != edge.FuncDecl_Name {
+		if decl.ParentEdgeKind() != edge.FuncDecl_Name {
 			return c, nil
 		}
 		decl = decl.Parent()
