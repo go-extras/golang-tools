@@ -30,7 +30,11 @@ func (h *handler) outlineHandler(ctx context.Context, req *mcp.CallToolRequest, 
 	}
 	var content []mcp.Content
 	for _, pkgPath := range params.PackagePaths {
-		if mp := md.NarrowestForPath(metadata.PackagePath(pkgPath)); mp != nil {
+		mp := md.NarrowestForPath(metadata.PackagePath(pkgPath))
+		if mp == nil && wantsBrief(req) {
+			mp = packageInDirectory(md, snapshot.Folder().Path(), pkgPath)
+		}
+		if mp != nil {
 			if summary := summarizePackage(ctx, snapshot, mp); summary != "" {
 				content = append(content, &mcp.TextContent{Text: summary})
 			}

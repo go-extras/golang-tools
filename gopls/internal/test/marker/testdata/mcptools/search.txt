@@ -12,6 +12,12 @@ go 1.21
 //@mcptool("go_search", `{"query": "foo"}`, output=foo)
 //@mcptool("go_search", `{"query": "bar"}`, output=bar)
 //@mcptool("go_search", `{"query": "baz"}`, output=baz)
+//@mcptool("go_search", `{"query": "foo"}`, output=fooBrief, brief=true)
+//@mcptool("go_search", `{"query": "bar"}`, output=barBrief, brief=true)
+//@mcptool("go_search", `{"query": "only"}`, output=onlyBrief, brief=true)
+//@mcptool("go_search", `{"query": "only", "include_tests": true}`, output=testsBrief, brief=true)
+//@mcptool("go_search", `{"query": "inATest"}`, output=queryBrief, brief=true)
+//@mcptool("go_search", `{"query": "absent"}`, output=absentBrief, brief=true)
 
 -- main.go --
 package main
@@ -50,6 +56,16 @@ const (
 
 var fOo = 3
 
+-- b/only.go --
+package b
+
+func only() {}
+
+-- b/only_test.go --
+package b
+
+func onlyInATest() {}
+
 -- @foo --
 Top symbol matches:
 	FOO (Function in `$WORKDIR/main.go`)
@@ -64,3 +80,27 @@ Top symbol matches:
 Top symbol matches:
 	baz (Type in `$WORKDIR/main.go`)
 	b.aZ (Constant in `$WORKDIR/b/b.go`)
+-- @fooBrief --
+Symbols that contain the query, the best first. Paths are relative to $WORKDIR
+	FOO (function) main.go:8
+	Foo (constant) a/a.go:4
+	fOo (variable) b/b.go:8
+Left out: _test.go files. Set include_tests to search them.
+-- @onlyBrief --
+Symbols that contain the query, the best first. Paths are relative to $WORKDIR
+	only (function) b/only.go:3
+Left out: _test.go files. Set include_tests to search them.
+-- @testsBrief --
+Symbols that contain the query, the best first. Paths are relative to $WORKDIR
+	only (function) b/only.go:3
+	onlyInATest (function) b/only_test.go:3
+-- @queryBrief --
+Symbols that contain the query, the best first. Paths are relative to $WORKDIR
+	onlyInATest (function) b/only_test.go:3
+-- @barBrief --
+Symbols that contain the query, the best first. Paths are relative to $WORKDIR
+	Bar (constant) a/a.go:5
+Left out: 2 that match only roughly.
+Left out: _test.go files. Set include_tests to search them.
+-- @absentBrief --
+No symbols found.

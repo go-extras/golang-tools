@@ -29,6 +29,25 @@ var Bar int // line comments get dropped
 
 var Baz string // Baz is not referenced
 
+-- b/b.go --
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"example.com/a/other"
+)
+
+func main() { //@mcptool("go_file_context", `{"file": "$WORKDIR/b/b.go"}`, output=brief, brief=true)
+	fmt.Println(strings.TrimSpace(name), other.Bar)
+}
+
+-- b/name.go --
+package main
+
+const name = " b "
+
 -- @content --
 File `$WORKDIR/a/main.go` is in package "example.com/a".
 Below is a summary of the APIs it uses from other files.
@@ -41,3 +60,19 @@ func Foo()
 var Bar int
 ```
 
+-- @brief --
+File `$WORKDIR/b/b.go` is in package "example.com/b".
+It uses these declarations from other files. Paths are relative to $WORKDIR
+Referenced declarations from b/name.go (package "example.com/b"):
+```go
+const name = " b "
+```
+
+Referenced declarations from a/other/other.go (package "example.com/a/other"):
+```go
+var Bar int
+```
+
+Names used from the standard library:
+	fmt: Println
+	strings: TrimSpace
