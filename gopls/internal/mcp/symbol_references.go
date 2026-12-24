@@ -35,9 +35,10 @@ type symbolReferencesParams struct {
 func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallToolRequest, params symbolReferencesParams) (*mcp.CallToolResult, any, error) {
 	countGoSymbolReferencesMCP.Inc()
 	symbols := alternatives(params.Symbol)
-	var tooMany []string
+	notLookedUp := ""
 	if len(symbols) > briefMaxQueries {
-		symbols, tooMany = symbols[:briefMaxQueries], symbols[briefMaxQueries:]
+		notLookedUp = fmt.Sprintf("Not looked up, because one call takes %d symbols: %s", briefMaxQueries, strings.Join(symbols[briefMaxQueries:], ", "))
+		symbols = symbols[:briefMaxQueries]
 	}
 	list := referenceList{brief: wantsBrief(req), symbols: len(symbols)}
 	if len(symbols) == 1 {
@@ -58,10 +59,13 @@ func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallTool
 		}
 	}
 	if len(failed) == len(symbols) {
+		if notLookedUp != "" {
+			failed = append(failed, errors.New(notLookedUp))
+		}
 		return nil, nil, errors.Join(failed...)
 	}
-	if len(tooMany) > 0 {
-		list.texts = append(list.texts, fmt.Sprintf("Not looked up, because one call takes %d symbols: %s\n", briefMaxQueries, strings.Join(tooMany, ", ")))
+	if notLookedUp != "" {
+		list.texts = append(list.texts, notLookedUp+"\n")
 	}
 	return list.result(), nil, nil
 }
