@@ -36,6 +36,7 @@ const (
 	briefMaxSymbols    = 40
 	briefMaxRough      = 10  // symbols that do not contain the query
 	briefMaxReferences = 100 // with the text of the line
+	briefMaxNumbers    = 500 // more references with their line numbers
 	briefMaxLine       = 120 // bytes
 )
 
@@ -224,13 +225,22 @@ func formatBriefReferences(root string, files []protocol.DocumentURI, byFile map
 	if total > briefMaxReferences {
 		fmt.Fprintf(&b, "The source line is shown for about %d of them, the others have only their line numbers.\n", briefMaxReferences)
 	}
-	left := briefMaxReferences
+	if total > briefMaxReferences+briefMaxNumbers {
+		b.WriteString("The files at the end have only the number of their references.\n")
+	}
+	left, numbers := briefMaxReferences, briefMaxNumbers
 	for _, file := range files {
 		refs := byFile[file]
 		if left < len(refs) && left < briefMaxReferences {
 			left = 0
 		}
 		if left == 0 {
+			if numbers < len(refs) {
+				numbers = 0
+				fmt.Fprintf(&b, "%s: %d references\n", shortPath(root, file), len(refs))
+				continue
+			}
+			numbers -= len(refs)
 			lines := make([]string, len(refs))
 			for i, ref := range refs {
 				lines[i] = fmt.Sprint(ref.line + 1)
@@ -260,10 +270,14 @@ func briefPlace(cur inspector.Cursor, earlier bool) string {
 	if !ok {
 		return ""
 	}
-	if name == cur && isDeclaringName(cur, earlier) {
+	declares := isDeclaringName(cur, earlier)
+	if name == cur && declares {
 		return "declaration"
 	}
 	text, _ := declarationName("", name)
+	if declares {
+		return "declaration in " + text // of a field, an interface method or a local name
+	}
 	return "in " + text
 }
 

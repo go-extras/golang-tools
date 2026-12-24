@@ -25,7 +25,6 @@ import (
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
-	"golang.org/x/tools/gopls/internal/cache/symbols"
 	"golang.org/x/tools/gopls/internal/golang"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
@@ -236,10 +235,15 @@ func newCallWalker(ctx context.Context, snapshot *cache.Snapshot, tests bool) (*
 	if err != nil {
 		return nil, err
 	}
+	packages, err := workspacePackages(ctx, snapshot)
+	if err != nil {
+		return nil, err
+	}
 	w := &callWalker{
 		snapshot:  snapshot,
 		tests:     tests,
 		root:      snapshot.Folder().Path(),
+		packages:  packages,
 		workspace: make(map[metadata.PackagePath]bool),
 		files:     make(map[protocol.DocumentURI]bool),
 		typed:     make(map[protocol.DocumentURI]typedFile),
@@ -257,13 +261,7 @@ func newCallWalker(ctx context.Context, snapshot *cache.Snapshot, tests bool) (*
 		for _, uri := range mp.CompiledGoFiles {
 			w.files[uri] = true
 		}
-		if len(mp.CompiledGoFiles) > 0 {
-			w.packages = append(w.packages, mp)
-		}
 	}
-	slices.SortFunc(w.packages, func(a, b *metadata.Package) int {
-		return cmp.Or(cmp.Compare(a.ForTest, b.ForTest), cmp.Compare(a.ID, b.ID))
-	})
 	return w, nil
 }
 
@@ -272,17 +270,7 @@ func newCallWalker(ctx context.Context, snapshot *cache.Snapshot, tests bool) (*
 func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callNode, error) {
 	symbol = plainReceiver(strings.TrimSpace(symbol))
 	if path != "" {
-		uri := protocol.URIFromPath(path)
-		loc, err := symbolLocation(ctx, w.snapshot, uri, symbol)
-		if err != nil {
-			// The file can also belong to the package that qualifies the
-			// symbol, as in main.main.
-			if _, name, ok := strings.Cut(symbol, "."); ok {
-				if inner, innerErr := symbolLocation(ctx, w.snapshot, uri, name); innerErr == nil {
-					loc, err = inner, nil
-				}
-			}
-		}
+		loc, err := symbolInFile(ctx, w.snapshot, protocol.URIFromPath(path), symbol)
 		if err != nil {
 			// The symbol can belong to a package that the file does not import.
 			if found, foundErr := w.resolve(ctx, "", symbol); foundErr == nil {
@@ -300,62 +288,32 @@ func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callN
 		return []*callNode{n}, nil
 	}
 
-	ids := make([]metadata.PackageID, len(w.packages))
-	for i, mp := range w.packages {
-		ids[i] = mp.ID
-	}
-	index, err := w.snapshot.Symbols(ctx, ids...)
+	index, err := newNameIndex(ctx, w.snapshot, w.packages)
 	if err != nil {
 		return nil, err
 	}
 	var found []*callNode
 	other := false // the symbol is not a function
-	add := func(loc protocol.Location) error {
-		n, err := w.nodeAt(ctx, loc)
-		if err != nil {
-			return err
-		}
-		if n == nil || n.value {
-			other = true
-		} else if !slices.Contains(found, n) {
-			found = append(found, n)
+	add := func(declarations []named) error {
+		for _, declaration := range declarations {
+			n, err := w.nodeAt(ctx, declaration.loc)
+			if err != nil {
+				return err
+			}
+			if n == nil || n.value {
+				other = true
+			} else if !slices.Contains(found, n) {
+				found = append(found, n)
+			}
 		}
 		return nil
 	}
-	// declared adds the symbols of a package that match.
-	declared := func(pkg *symbols.Package, match func(name string) bool) (bool, error) {
-		any := false
-		for i, list := range pkg.Symbols {
-			for _, sym := range list {
-				if match(sym.Name) {
-					any = true
-					if err := add(pkg.Files[i].Location(sym.Range)); err != nil {
-						return any, err
-					}
-				}
-			}
-		}
-		return any, nil
+	qualified, err := index.qualified(ctx, symbol)
+	if err != nil {
+		return nil, err
 	}
-	for i, mp := range w.packages {
-		name, ok := cutPackage(mp, symbol)
-		if !ok {
-			continue
-		}
-		any, err := declared(index[i], func(s string) bool { return s == name })
-		if err != nil {
-			return nil, err
-		}
-		if !any && mp.ForTest == "" && strings.Contains(name, ".") {
-			// The method can come from an embedded type.
-			if loc, err := symbolLocation(ctx, w.snapshot, mp.CompiledGoFiles[0], name); err == nil {
-				if err := add(loc); err != nil {
-					return nil, err
-				}
-			} else if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-		}
+	if err := add(qualified); err != nil {
+		return nil, err
 	}
 	if len(found) > 0 {
 		return found, nil
@@ -364,10 +322,12 @@ func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callN
 		return nil, notFunction(symbol)
 	}
 	// The package can be missing. Accept the name if it is the only one.
-	for i := range w.packages {
-		if _, err := declared(index[i], func(s string) bool { return s == symbol || strings.HasSuffix(s, "."+symbol) }); err != nil {
-			return nil, err
-		}
+	unqualified, err := index.unqualified(ctx, symbol)
+	if err != nil {
+		return nil, err
+	}
+	if err := add(unqualified); err != nil {
+		return nil, err
 	}
 	if len(found) == 0 {
 		return nil, fmt.Errorf("no function or method %s in the workspace. Write it as package.Function or package.Type.Method, or set file", symbol)
@@ -391,25 +351,6 @@ func (w *callWalker) ambiguous(symbol string, nodes []*callNode) error {
 
 func notFunction(symbol string) error {
 	return fmt.Errorf("%s is not a function or method. Use go_symbol_references for other symbols", symbol)
-}
-
-// cutPackage removes the name, the import path or its last elements from a
-// qualified symbol.
-func cutPackage(mp *metadata.Package, symbol string) (string, bool) {
-	if name, ok := strings.CutPrefix(symbol, string(mp.Name)+"."); ok {
-		return name, true
-	}
-	path := string(mp.PkgPath)
-	for {
-		if name, ok := strings.CutPrefix(symbol, path+"."); ok {
-			return name, true
-		}
-		_, rest, ok := strings.Cut(path, "/")
-		if !ok {
-			return "", false
-		}
-		path = rest
-	}
 }
 
 func (w *callWalker) position(uri protocol.DocumentURI, line uint32) string {

@@ -7,6 +7,12 @@ This test exercises the "go_symbol_references" MCP tool.
 -- go.mod --
 module example.com
 
+go 1.23
+
+require example.org/ext v0.0.0
+
+replace example.org/ext v0.0.0 => ./ext
+
 // TODO(rfindley): add error assertions here.
 
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/a/a.go","symbol":"Foo"}`, output=aFoo)
@@ -16,6 +22,27 @@ module example.com
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"(a.T).Bar"}`, output=aBar)
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"a.Foo"}`, output=aFooBrief, brief=true)
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/a/a.go","symbol":"T.Bar"}`, output=aBarBrief, brief=true)
+
+// Without a file, the name is enough if it is unique.
+//@mcptool("go_symbol_references", `{"symbol":"a.Foo"}`, output=aFoo)
+//@mcptool("go_symbol_references", `{"symbol":"Foo"}`, output=aFooBrief, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"(*example.com/a.T).Bar"}`, output=aBarBrief, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"job.name"}`, output=field, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"job.Run"}`, output=run, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"nightly.Run"}`, output=run, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"Runner.Run"}`, output=runner, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"ext.Far"}`, output=far, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"near.Far"}`, output=far, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"Mixed"}`, output=mixed, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"Same"}`, output=same)
+//@mcptool("go_symbol_references", `{"symbol":"a.Missing"}`, output=missing)
+
+// A file that does not know the symbol does not matter. One that does goes first.
+//@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"T.Bar"}`, output=aBarBrief, brief=true)
+//@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"c.Same"}`, output=cSame, brief=true)
+//@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"b.Same"}`, output=bSame, brief=true)
+//@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"Same"}`, output=bSame, brief=true)
+//@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"nowhere"}`, output=nowhere)
 
 -- a/a.go --
 package a
@@ -38,6 +65,42 @@ import "example.com/a"
 func callFoo() {
     a.Foo()
 }
+
+func Same() {}
+
+-- c/c.go --
+package c
+
+import near "example.org/ext"
+
+type Runner interface{ Run() }
+
+type job struct{ name string }
+
+func (j job) Run() { println(j.name) }
+
+type nightly struct{ job }
+
+func start(r Runner) {
+	r.Run()
+	near.Far()
+}
+
+func Same() {}
+
+func Mixed() {}
+
+type other struct{ Mixed int }
+
+-- ext/go.mod --
+module example.org/ext
+
+go 1.23
+
+-- ext/ext.go --
+package ext
+
+func Far() {}
 
 -- @aFoo --
 The object has 3 references. Their locations are listed below
@@ -74,3 +137,49 @@ b/b.go
 References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
 a/a.go
 	11 declaration: func (T) Bar() {}
+Uses through interfaces of the workspace are included.
+-- @field --
+References: 2 in 1 files, with the declaration. Paths are relative to $WORKDIR
+c/c.go
+	7 declaration in job: type job struct{ name string }
+	9 in job.Run: func (j job) Run() { println(j.name) }
+-- @run --
+References: 2 in 1 files, with the declaration. Paths are relative to $WORKDIR
+c/c.go
+	9 declaration: func (j job) Run() { println(j.name) }
+	14 in start: r.Run()
+Uses through interfaces of the workspace are included.
+-- @runner --
+References: 2 in 1 files, with the declaration. Paths are relative to $WORKDIR
+c/c.go
+	5 declaration in Runner: type Runner interface{ Run() }
+	14 in start: r.Run()
+Uses of its implementations in the workspace are included.
+-- @far --
+References: 2 in 2 files, with the declaration. Paths are relative to $WORKDIR
+ext/ext.go
+	3 declaration: func Far() {}
+c/c.go
+	15 in start: near.Far()
+-- @mixed --
+References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
+c/c.go
+	20 declaration: func Mixed() {}
+Other symbols have the same name. Their references are not listed:
+- c.other.Mixed c/c.go:22
+-- @same --
+Same is ambiguous. Qualify it with the package path and the type, or set file:
+- b.Same b/b.go:9
+- c.Same c/c.go:18
+-- @cSame --
+References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
+c/c.go
+	18 declaration: func Same() {}
+-- @bSame --
+References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
+b/b.go
+	9 declaration: func Same() {}
+-- @missing --
+no symbol a.Missing in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+-- @nowhere --
+failed to resolve name "nowhere"

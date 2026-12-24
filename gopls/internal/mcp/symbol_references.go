@@ -5,12 +5,14 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"regexp"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/tools/gopls/internal/cache"
@@ -23,8 +25,8 @@ import (
 // symbolReferencesParams defines the parameters for the "go_symbol_references"
 // tool.
 type symbolReferencesParams struct {
-	File   string `json:"file" jsonschema:"the absolute path to the file containing the symbol"`
-	Symbol string `json:"symbol" jsonschema:"the symbol or qualified symbol"`
+	Symbol string `json:"symbol" jsonschema:"the symbol, such as Foo, T.Method, T.Field or lib.T.Method. Without file, qualify it with its package name or path, such as lib.Foo or example.com/lib.T.Method, unless the name is unique"`
+	File   string `json:"file,omitempty" jsonschema:"the absolute path to a file that declares or uses the symbol. Omit it if you know only the name"`
 }
 
 // symbolReferencesHandler is the handler for the "go_symbol_references" tool.
@@ -32,20 +34,12 @@ type symbolReferencesParams struct {
 // locations.
 func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallToolRequest, params symbolReferencesParams) (*mcp.CallToolResult, any, error) {
 	countGoSymbolReferencesMCP.Inc()
-	fh, snapshot, release, err := h.fileOf(ctx, params.File)
+	snapshot, release, loc, others, err := h.findSymbol(ctx, params.File, params.Symbol)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer release()
 
-	if snapshot.FileKind(fh) != file.Go {
-		return nil, nil, fmt.Errorf("can't provide references for non-Go files")
-	}
-
-	loc, err := symbolLocation(ctx, snapshot, fh.URI(), params.Symbol)
-	if err != nil {
-		return nil, nil, err
-	}
 	declFH, err := snapshot.ReadFile(ctx, loc.URI)
 	if err != nil {
 		return nil, nil, err
@@ -54,11 +48,77 @@ func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallTool
 	if err != nil {
 		return nil, nil, err
 	}
+	note := ""
+	if len(others) > 0 {
+		note = "Other symbols have the same name. Their references are not listed:" + listNamed(snapshot.Folder().Path(), others) + "\n"
+	}
 	if wantsBrief(req) && len(refs) > 0 {
-		return textResult(briefReferences(ctx, snapshot, refs)), nil, nil
+		return textResult(briefReferences(ctx, snapshot, refs) + throughInterfaces(ctx, snapshot, loc) + note), nil, nil
 	}
 	formatted, err := formatReferences(ctx, snapshot, refs)
+	if err == nil && note != "" {
+		formatted.Content = append(formatted.Content, &mcp.TextContent{Text: note})
+	}
 	return formatted, nil, err
+}
+
+// throughInterfaces says that the references of a method include its uses
+// through interfaces. An agent that does not know it searches the text for them.
+func throughInterfaces(ctx context.Context, snapshot *cache.Snapshot, loc protocol.Location) string {
+	if cur, _, ok := referenceCursor(ctx, snapshot, loc); ok {
+		switch _, kind := declarationName("", cur); kind {
+		case methodDeclaration:
+			return "Uses through interfaces of the workspace are included.\n"
+		case interfaceMethodDeclaration:
+			return "Uses of its implementations in the workspace are included.\n"
+		}
+	}
+	return ""
+}
+
+// findSymbol returns the declaration of a symbol, and the snapshot that has
+// it. The file can be empty. The symbol can also belong to a package that the
+// file does not import.
+func (h *handler) findSymbol(ctx context.Context, path, symbol string) (_ *cache.Snapshot, release func(), loc protocol.Location, others []named, err error) {
+	symbol = plainReceiver(strings.TrimSpace(symbol))
+	if path != "" {
+		fh, snapshot, release, err := h.fileOf(ctx, path)
+		if err != nil {
+			return nil, nil, loc, nil, err
+		}
+		if snapshot.FileKind(fh) != file.Go {
+			release()
+			return nil, nil, loc, nil, fmt.Errorf("can't provide references for non-Go files")
+		}
+		loc, err := symbolInFile(ctx, snapshot, fh.URI(), symbol)
+		if err != nil {
+			// The first error says more about the file.
+			var byName error
+			if loc, others, byName = symbolByName(ctx, snapshot, symbol); byName != nil {
+				release()
+				return nil, nil, loc, nil, err
+			}
+		}
+		return snapshot, release, loc, others, nil
+	}
+
+	err = fmt.Errorf("no active builds")
+	for _, view := range h.session.Views() {
+		snapshot, release, viewErr := view.Snapshot()
+		if viewErr != nil {
+			continue // snapshot is shutting down
+		}
+		loc, others, viewErr := symbolByName(ctx, snapshot, symbol)
+		if viewErr == nil {
+			return snapshot, release, loc, others, nil
+		}
+		release()
+		err = viewErr
+		if _, missing := errors.AsType[*noSymbolError](viewErr); !missing {
+			break
+		}
+	}
+	return nil, nil, loc, nil, err
 }
 
 // symbolLocation returns the protocol.Location of the given symbol within the file uri, or an error if it cannot be located.
