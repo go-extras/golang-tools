@@ -110,7 +110,7 @@ func TestFormatBriefReferences(t *testing.T) {
 	for i := range briefMaxReferences - 3 {
 		refs[second] = append(refs[second], briefReference{line: uint32(i), text: "F()"})
 	}
-	got := formatBriefReferences(root, []protocol.DocumentURI{first, second, last}, refs)
+	got := formatBriefReferences(root, []protocol.DocumentURI{first, second, last}, refs, 1, true)
 	want := fmt.Sprintf("References: %d in 3 files, with the declaration. Paths are relative to %s\n", briefMaxReferences+1, filepath.ToSlash(root)) +
 		fmt.Sprintf("The source line is shown for about %d of them, the others have only their line numbers.\n", briefMaxReferences) +
 		"a/a.go\n\t3 declaration: func F() {\n\t10 in (*T).M: F(F)\nb.go\n\t1: F()\n"
@@ -134,7 +134,7 @@ func TestFormatManyReferences(t *testing.T) {
 			refs[file] = append(refs[file], briefReference{line: uint32(line), text: "F()"})
 		}
 	}
-	got := formatBriefReferences(root, files, refs)
+	got := formatBriefReferences(root, files, refs, 1, true)
 	for _, want := range []string{
 		"The files at the end have only the number of their references.\n",
 		fmt.Sprintf(", %d\nf2.go: 2 references\nf3.go: 1 references\n", briefMaxNumbers-1),
@@ -142,6 +142,16 @@ func TestFormatManyReferences(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the answer lacks %q, it ends with %q", want, got[len(got)-120:])
 		}
+	}
+
+	// Several symbols share the limits. The first file is shown in any case.
+	few := map[protocol.DocumentURI][]briefReference{files[2]: refs[files[2]], files[3]: refs[files[3]]}
+	got = formatBriefReferences(root, files[2:], few, briefMaxReferences, false)
+	want := "References: 3 in 2 files, with the declaration.\n" +
+		"The source line is shown for about 1 of them, the others have only their line numbers.\n" +
+		"f2.go\n\t1: F()\n\t2: F()\nf3.go: 1\n"
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
 
