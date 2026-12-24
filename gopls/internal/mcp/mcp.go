@@ -463,20 +463,17 @@ Results are limited to 100 symbols.
 	case "go_symbol_references":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name: "go_symbol_references",
-			Description: `Provides the locations of references to a (possibly qualified)
-package-level Go symbol referenced from the current file.
+			Description: `Finds all references to a Go symbol: a function, type, variable, constant,
+field or method.
 
-For example, given arguments {"file": "/path/to/foo.go", "name": "Foo"},
-go_symbol_references returns references to the symbol "Foo" declared
-in the current package.
+The symbol is enough if you know only the name, as in {"symbol": "Foo"},
+{"symbol": "T.Method"} or {"symbol": "lib.T.Field"}. If several symbols have
+the name, the answer lists them, and you can qualify it with a package path,
+as in {"symbol": "example.com/lib.T.Method"}.
 
-Similarly, given arguments {"file": "/path/to/foo.go", "name": "lib.Bar"},
-go_symbol_references returns references to the symbol "Bar" in the imported lib
-package.
-
-Finally, symbol references supporting querying fields and methods: symbol
-"T.M" selects the "M" field or method of the "T" type (or value), and "lib.T.M"
-does the same for a symbol in the imported package "lib".
+With a file, the symbol means what it means there: "Foo" is declared in the
+package of the file, and "lib.Foo" comes from a package that it imports. This
+also finds symbols of other modules.
 `,
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.symbolReferencesHandler)
