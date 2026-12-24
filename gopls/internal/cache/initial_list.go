@@ -18,38 +18,54 @@ import (
 	"golang.org/x/tools/internal/packagesinternal"
 )
 
-// initialLists hands the result of a clean module query from one live view
-// to one other view. Only the read-only outputs of the built-in source
+// initialLists hands the result of a clean module or workspace query from
+// a live view to another. Only the read-only outputs of the built-in source
 // driver are shared. Each consumer still constructs its own metadata graph,
-// file handles, filters and diagnostics. There is no reuse across checkouts.
+// file handles, filters and diagnostics. A sibling module also needs
+// a verified inventory and a relocated list.
+// The same lock tracks editor lifetimes for optional analysis preparation.
 type initialLists struct {
-	verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)
-	mu     sync.Mutex
-	byRoot map[string]initialList
+	read              func(context.Context, string, string) ([]byte, bool)
+	verify, workspace listVerifier
+	mu                sync.Mutex
+	byRoot            map[string]initialList
+	facts             map[string]*factGroup
+	preparing         bool // at most one speculative analysis per cache
 }
 
 type initialList struct {
-	owner    *View
-	key      listKey
-	packages []*packages.Package
+	owner     *View
+	key       listKey
+	packages  []*packages.Package
+	inventory listInventory
 }
 
 type listKey struct {
 	root, module, sdk, modcache, version string
 	mode                                 packages.LoadMode
+	workspace                            bool
 	env, inputs                          [32]byte
 }
 
 // SetSourceVerifier configures initial module list handoffs before NewSession.
 // A verifier must reject local replacements outside the fingerprinted trees.
 func (c *Cache) SetSourceVerifier(verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)) {
-	c.initialLists.verify = verify
+	c.initialLists.read = nil
+	if verify == nil {
+		c.initialLists.verify = nil
+		return
+	}
+	c.initialLists.verify = func(ctx context.Context, root, sdk, mod string) ([32]byte, [32]byte, listInventory, bool) {
+		key, fence, ok := verify(ctx, root, sdk, mod)
+		return key, fence, listInventory{}, ok
+	}
 }
 
 func (l *initialLists) forget(v *View) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	v.listClosed = true
+	l.forgetFacts(v)
 	for root, list := range l.byRoot {
 		if list.owner == v {
 			delete(l.byRoot, root)
@@ -71,7 +87,7 @@ func (l *initialLists) take(v *View, key listKey) []*packages.Package {
 	return list.packages
 }
 
-func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package) {
+func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package, inventory listInventory) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Hold at most one graph per checkout, and never keep a view alive
@@ -82,49 +98,116 @@ func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package) {
 	if l.byRoot == nil {
 		l.byRoot = make(map[string]initialList)
 	}
-	l.byRoot[key.root] = initialList{v, key, pkgs}
+	l.byRoot[key.root] = initialList{v, key, pkgs, inventory}
 }
 
-func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, error) {
+// loadPackages returns the packages for this snapshot. If finish is
+// non-nil, the caller must call it before releasing the load context.
+func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, func(), error) {
 	l := s.view.initialLists
 	key, eligible := s.listKey(cfg, query, scopes)
 	ctx := cfg.Context
 	var fence [32]byte
+	var inventory listInventory
 	if eligible {
-		key.inputs, fence, eligible = l.verify(ctx, key.root, key.sdk, key.modcache)
+		key.inputs, fence, inventory, eligible = l.verifier(key)(ctx, key.root, key.sdk, key.modcache)
 		if eligible && ctx.Err() == nil {
-			if result := l.take(s.view, key); result != nil {
-				return result, nil
+			// A workspace must qualify through its entire inventory.
+			// Only the module protocol supports same-root transfers.
+			if !key.workspace {
+				if result := l.take(s.view, key); result != nil {
+					return result, nil, nil
+				}
+			}
+			if pkgs := l.fromSibling(ctx, s.view, key, inventory); pkgs != nil {
+				// Don't chain relocations. Only a fresh load surrounded by
+				// two matching checks can supply another checkout.
+				if !key.workspace {
+					l.put(s.view, key, pkgs, listInventory{})
+				}
+				return pkgs, nil, nil
 			}
 		}
 	}
 	pkgs, err := packages.Load(cfg, query...)
 	sharing.loads.Add(1)
 	sharing.loadedPackages.Add(int64(len(pkgs)))
-	if eligible && err == nil && ctx.Err() == nil && cleanModuleSources(cfg.Dir, scopes, pkgs) && key.covers(pkgs) {
-		// A scan after loading alone could bind old output to a newer
-		// tree. Both scans must match before offering the result.
-		if after, end, ok := l.verify(ctx, key.root, key.sdk, key.modcache); ok && key.inputs == after && fence == end && ctx.Err() == nil {
-			l.put(s.view, key, pkgs)
+	if eligible && err == nil && ctx.Err() == nil &&
+		(!key.workspace || len(inventory.files) != 0) && key.clean(scopes, pkgs) && key.covers(pkgs) {
+		list := initialList{s.view, key, pkgs, inventory}
+		return pkgs, l.verifyHandoff(ctx, list, fence), nil
+	}
+	return pkgs, nil, err
+}
+
+// verifyHandoff overlaps the second source walk with building metadata and
+// reading files. Only a later consumer needs this check. Publish nothing
+// until both walks agree and the caller has joined the worker.
+func (l *initialLists) verifyHandoff(ctx context.Context, list initialList, fence [32]byte) func() {
+	key := list.key
+	var done sync.WaitGroup
+	var verified bool
+	done.Go(func() {
+		after, end, again, ok := l.verifier(key)(ctx, key.root, key.sdk, key.modcache)
+		if !ok || key.inputs != after || fence != end {
+			return
+		}
+		if again.external != list.inventory.external || !maps.Equal(again.files, list.inventory.files) {
+			if key.workspace {
+				return
+			}
+			list.inventory = listInventory{}
+		}
+		verified = true
+	})
+	return func() {
+		done.Wait()
+		if verified && ctx.Err() == nil {
+			l.put(list.owner, key, list.packages, list.inventory)
 		}
 	}
-	return pkgs, err
 }
 
 func (s *Snapshot) listKey(cfg *packages.Config, query []string, scopes []loadScope) (listKey, bool) {
 	v := s.view
-	if v.initialLists == nil || v.initialLists.verify == nil || !sharing.enabled.Load() ||
-		s.sequenceID != 0 || v.typ != GoModView || !cfg.Tests || len(cfg.Overlay) != 0 ||
-		!slices.Equal(cfg.BuildFlags, []string{"-mod=readonly"}) ||
-		!slices.Equal(query, []string{filepath.Join(cfg.Dir, "..."), "builtin"}) ||
-		len(scopes) != 2 || scopes[1] != packageLoadScope("builtin") {
+	if v.initialLists == nil || !sharing.enabled.Load() || s.sequenceID != 0 || !cfg.Tests || len(cfg.Overlay) != 0 {
 		return listKey{}, false
 	}
-	mod, ok := scopes[0].(moduleLoadScope)
 	goenv := v.folder.Env
 	version := v.GoVersionString()
-	if !ok || mod.dir != cfg.Dir || mod.modulePath == "" || goenv.EffectiveGOPACKAGESDRIVER != "" ||
-		(version != "go1.27.4" && version != "go1.27.5") {
+	if goenv.EffectiveGOPACKAGESDRIVER != "" || (version != "go1.27.4" && version != "go1.27.5") {
+		return listKey{}, false
+	}
+	key := listKey{
+		root: cfg.Dir, mode: cfg.Mode,
+		sdk: goenv.GOROOT, modcache: goenv.GOMODCACHE, version: version,
+	}
+	work, flags := "off", "-mod=readonly"
+	switch v.typ {
+	case GoModView:
+		if v.initialLists.verify == nil || !slices.Equal(query, []string{filepath.Join(cfg.Dir, "..."), "builtin"}) ||
+			len(scopes) != 2 || scopes[1] != packageLoadScope("builtin") {
+			return listKey{}, false
+		}
+		mod, ok := scopes[0].(moduleLoadScope)
+		if !ok || mod.dir != cfg.Dir || mod.modulePath == "" {
+			return listKey{}, false
+		}
+		key.module = mod.modulePath
+	case GoWorkView:
+		if v.initialLists.workspace == nil || !key.ordinaryModule() {
+			return listKey{}, false
+		}
+		modules, ok := workspaceModules(cfg.Dir, query, scopes)
+		if !ok {
+			return listKey{}, false
+		}
+		key.module, key.workspace = modules, true
+		work, flags = filepath.Join(cfg.Dir, "go.work"), "-mod=vendor"
+	default:
+		return listKey{}, false
+	}
+	if !slices.Equal(cfg.BuildFlags, []string{flags}) {
 		return listKey{}, false
 	}
 	// The driver passes the effective environment to the go command.
@@ -137,18 +220,19 @@ func (s *Snapshot) listKey(cfg *packages.Config, query []string, scopes []loadSc
 		}
 		env[k] = value
 	}
-	if env["GOWORK"] != "off" || env["CGO_ENABLED"] != "0" || env["GOTOOLCHAIN"] != "local" ||
-		env["GO111MODULE"] == "off" || env["GOFLAGS"] != "-mod=readonly" || env["GOENV"] != "off" ||
+	if env["GOWORK"] != work || env["CGO_ENABLED"] != "0" || env["GOTOOLCHAIN"] != "local" ||
+		env["GO111MODULE"] == "off" || env["GOFLAGS"] != flags || env["GOENV"] != "off" ||
 		env["GOPROXY"] != "off" || env["GOEXPERIMENT"] != "" || env["GOCACHEPROG"] != "" {
 		return listKey{}, false
+	}
+	if key.workspace {
+		// This is the one environment value relative to the checkout.
+		// Require its exact absolute value above before normalizing it.
+		env["GOWORK"] = "go.work"
 	}
 	h := sha256.New()
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		h.Write([]byte(name + "=" + env[name] + "\x00"))
-	}
-	key := listKey{
-		root: cfg.Dir, module: mod.modulePath, mode: cfg.Mode,
-		sdk: goenv.GOROOT, modcache: goenv.GOMODCACHE, version: version,
 	}
 	h.Sum(key.env[:0])
 	return key, true
@@ -180,7 +264,7 @@ func (k listKey) covers(pkgs []*packages.Package) bool {
 				}
 			}
 			for mod := pkg.Module; mod != nil; mod = mod.Replace {
-				if mod.Dir != "" && !k.contains(mod.Dir) || mod.GoMod != "" && !k.contains(mod.GoMod) {
+				if mod.Error != nil || mod.Dir != "" && !k.contains(mod.Dir) || mod.GoMod != "" && !k.contains(mod.GoMod) {
 					return false
 				}
 			}

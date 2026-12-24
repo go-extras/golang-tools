@@ -317,6 +317,8 @@ func NewServer(session *cache.Session, lspServer protocol.Server, rootsHandler f
 		"go_diagnostics",
 		"go_rename_symbol",
 		"go_symbol_references",
+		"go_symbol_source",
+		"go_call_hierarchy",
 		"go_search",
 		"go_file_context",
 		"go_vulncheck"}
@@ -364,6 +366,31 @@ func NewServer(session *cache.Session, lspServer protocol.Server, rootsHandler f
 
 func addToolByName(mcpServer *mcp.Server, h handler, name string) {
 	switch name {
+	case "go_call_hierarchy":
+		mcp.AddTool(mcpServer, &mcp.Tool{
+			Name: "go_call_hierarchy",
+			Description: `Follows calls between Go functions: callers, callees, or the path between two functions.
+
+To find how one function reaches another, pass both: {"symbol": "lib.Engine.Process",
+"from": "main.main"} returns the most direct call path and up to two others in one request,
+with the source line of each call and the conditions around it. For other paths, "through"
+and "avoid" list functions, types or packages that a path must or must not contain:
+"through": ["lib.Queue.handle"], "avoid": ["replay"]. The start of a path is always allowed.
+
+To see who calls a function, pass {"symbol": "lib.T.Method"}. For the functions that
+it calls, add "direction": "callees". The answer is a tree with the position of each call.
+
+A symbol is qualified with its package name or import path. With "file" it can also be
+a name that is visible in that file, such as "Foo" or "T.Method".
+
+Functions that are passed as values, such as handlers, are followed to the place that calls
+them, and a call of a function value lists the functions that the program passes for it.
+Calls through interfaces are followed and marked. Test files are left out unless
+"include_tests" is set.
+Large answers are cut and say so.
+`,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, h.callHierarchyHandler)
 	case "go_context":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_context",
@@ -428,7 +455,8 @@ go_rename_symbol returns the edits necessary to rename the symbol "Foo" (located
 
 Search for symbols using case-insensitive fuzzy search, which may match all or
 part of the fully qualified symbol name. For example, the query 'foo' matches
-Go symbols 'Foo', 'fooBar', 'futils.Oboe', 'github.com/foo/bar.Baz'.
+Go symbols 'Foo', 'fooBar', 'futils.Oboe', 'github.com/foo/bar.Baz'. The query
+'foo|bar' searches both names.
 
 Results are limited to 100 symbols.
 `,
@@ -437,23 +465,36 @@ Results are limited to 100 symbols.
 	case "go_symbol_references":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name: "go_symbol_references",
-			Description: `Provides the locations of references to a (possibly qualified)
-package-level Go symbol referenced from the current file.
+			Description: `Finds all references to a Go symbol: a function, type, variable, constant,
+field or method.
 
-For example, given arguments {"file": "/path/to/foo.go", "name": "Foo"},
-go_symbol_references returns references to the symbol "Foo" declared
-in the current package.
+The symbol is enough if you know only the name, as in {"symbol": "Foo"},
+{"symbol": "T.Method"} or {"symbol": "lib.T.Field"}. If several symbols have
+the name, the answer lists them, and you can qualify it with a package path,
+as in {"symbol": "example.com/lib.T.Method"}.
 
-Similarly, given arguments {"file": "/path/to/foo.go", "name": "lib.Bar"},
-go_symbol_references returns references to the symbol "Bar" in the imported lib
-package.
-
-Finally, symbol references supporting querying fields and methods: symbol
-"T.M" selects the "M" field or method of the "T" type (or value), and "lib.T.M"
-does the same for a symbol in the imported package "lib".
+With a file, the symbol means what it means there: "Foo" is declared in the
+package of the file, and "lib.Foo" comes from a package that it imports. This
+also finds symbols of other modules.
 `,
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.symbolReferencesHandler)
+	case "go_symbol_source":
+		mcp.AddTool(mcpServer, &mcp.Tool{
+			Name: "go_symbol_source",
+			Description: `Shows the source code of functions, methods, types, constants and variables by name.
+
+Use it instead of a text search and reading a part of the file. For example,
+{"symbols": ["lib.New", "T.Method"]} returns both declarations with their comments
+and the lines that they have in their files. A field shows its struct. For a type,
+the answer also lists its methods and their lines.
+
+Symbols of imported packages work, too, such as "http.Client.Do". If several symbols
+have a name, qualify it with a package path, as in "example.com/lib.T.Method".
+With a file, the symbols mean what they mean there.
+`,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, h.symbolSourceHandler)
 	case "go_workspace":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_workspace",

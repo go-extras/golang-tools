@@ -94,7 +94,7 @@ func cloneSymbolResults(res []protocol.SymbolInformation) []protocol.SymbolInfor
 }
 
 // Only the embedded engine opts into verified source list handoffs. Its
-// initial file reads can populate the bounded symbol index for both views.
+// initial file reads can index files inside the module for both views.
 // The caller holds s.mu.
 func (s *Snapshot) initialSymbolIndexLocked() bool {
 	return s.initialSources && s.view.initialLists != nil && s.view.initialLists.verify != nil &&
@@ -110,10 +110,6 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 	res := make([]*symbols.Package, len(ids))
 	s.mu.Lock()
 	meta := s.meta
-	// Most files in an initial shared module already have declaration
-	// tables. Assemble those packages on the caller, avoiding a goroutine
-	// and a semaphore handoff for each package in a workspace search.
-	serial := shared && s.initialSymbolIndexLocked()
 	if shared && s.symbols != nil {
 		for i, id := range ids {
 			res[i] = s.symbols[meta.Packages[id]].Value()
@@ -131,7 +127,9 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 		if shared {
 			missing = append(missing, i)
 		}
-		resolve := func() error {
+		// An initial workspace search can still need cold dependency
+		// tables. Use the same bounded package parallelism on every view.
+		g.Go(func() error {
 			mp := meta.Packages[id]
 			if mp == nil {
 				return bug.Errorf("missing metadata for %q", id)
@@ -167,14 +165,7 @@ func (s *Snapshot) Symbols(ctx context.Context, ids ...PackageID) ([]*symbols.Pa
 
 			res[i] = pkg
 			return nil
-		}
-		if serial {
-			if err := resolve(); err != nil {
-				return res, err
-			}
-		} else {
-			g.Go(resolve)
-		}
+		})
 	}
 
 	if err := g.Wait(); err != nil {

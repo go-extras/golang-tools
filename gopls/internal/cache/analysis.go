@@ -112,12 +112,31 @@ const AnalysisProgressTitle = "Analyzing Dependencies"
 //
 // Notifications of progress may be sent to the optional reporter.
 func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Package, reporter *progress.Tracker) ([]*Diagnostic, error) {
+	return s.analyze(ctx, moremaps.KeySlice(pkgs), pkgs, reporter)
+}
+
+// analysisLimiter belongs to one pass. A pass preparing import facts
+// has no diagnostic roots. Let that speculative work run just
+// one package at a time so it cannot fill all shared analysis slots while
+// the next editor is opening a worktree.
+func analysisLimiter(pkgs map[PackageID]*metadata.Package) chan unit {
+	if pkgs == nil {
+		return make(chan unit, 1)
+	}
+	return make(chan unit, runtime.GOMAXPROCS(0))
+}
+
+// analyze computes the graph reachable from ids. Only packages in pkgs
+// need the full set of analyzers and may contribute diagnostics. A pass
+// preparing import facts uses nil for pkgs throughout, including when
+// consulting resident summaries and memoizing analysis keys.
+func (s *Snapshot) analyze(ctx context.Context, ids []PackageID, pkgs map[PackageID]*metadata.Package, reporter *progress.Tracker) ([]*Diagnostic, error) {
 	start := time.Now() // for progress reporting
 
 	var tagStr string // sorted comma-separated list of PackageIDs
 	{
-		keys := make([]string, 0, len(pkgs))
-		for id := range pkgs {
+		keys := make([]string, 0, len(ids))
+		for _, id := range ids {
 			keys = append(keys, string(id))
 		}
 		sort.Strings(keys)
@@ -166,11 +185,13 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 		}
 	}
 	facty = requiredAnalyzers(facty)
+	if len(pkgs) == 0 && len(facty) == 0 {
+		return nil, nil
+	}
 
 	batch, release := s.acquireTypeChecking()
 	defer release()
 
-	ids := moremaps.KeySlice(pkgs)
 	handles, err := s.getPackageHandles(ctx, ids)
 	if err != nil {
 		return nil, err
@@ -249,15 +270,17 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 		return an, nil
 	}
 
-	// For root packages, we run the enabled set of analyzers.
+	// Only diagnostics roots run the complete set of enabled analyzers.
 	var roots []*analysisNode
-	for id := range pkgs {
+	for _, id := range ids {
 		root, err := makeNode(nil, id)
 		if err != nil {
 			return nil, err
 		}
-		root.analyzers = enabledAnalyzers
-		roots = append(roots, root)
+		if _, full := pkgs[id]; full {
+			root.analyzers = enabledAnalyzers
+			roots = append(roots, root)
+		}
 	}
 
 	// Progress reporting. If supported, gopls reports progress on analysis
@@ -318,15 +341,22 @@ func (s *Snapshot) Analyze(ctx context.Context, pkgs map[PackageID]*metadata.Pac
 	// Note: avoid g.SetLimit here: it makes g.Go stop accepting work, which
 	// prevents workers from enqeuing, and thus finishing, and thus allowing the
 	// group to make progress: deadlock.
-	limiter := make(chan unit, runtime.GOMAXPROCS(0))
+	limiter := analysisLimiter(pkgs)
 	var completed atomic.Int64
 	completed.Store(available)
 
 	var enqueue func(*analysisNode)
 	enqueue = func(an *analysisNode) {
 		g.Go(func() error {
-			limiter <- unit{}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case limiter <- unit{}:
+			}
 			defer func() { <-limiter }()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 
 			// Check to see if we already have a valid cache key. If not, compute it.
 			//
@@ -718,7 +748,7 @@ func (an *analysisNode) run(ctx context.Context) (*analyzeSummary, error) {
 		summaries[root.stableName] = root.summary
 	}
 	if an.transientParses != nil {
-		an.transientParses.releaseDependencyFiles(pkg.pkg.CompiledGoFiles())
+		an.transientParses.releaseDiskFiles(pkg.pkg.CompiledGoFiles())
 	}
 
 	return &analyzeSummary{

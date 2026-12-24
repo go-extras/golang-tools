@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"sync/atomic"
 	"weak"
 
+	"golang.org/x/mod/module"
 	"golang.org/x/tools/go/types/objectpath"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/methodsets"
@@ -181,6 +183,12 @@ type Snapshot struct {
 	// when the workspace is reinitialized: both can make the file loadable.
 	unloadableFiles *persistent.Set[protocol.DocumentURI]
 
+	// nonloadablePaths keeps track of package paths that
+	// [Snapshot.MetadataForPath] failed to load. Cleared when the workspace is
+	// reinitialized (e.g. go.mod/go.work edits) or a Go file undergoes a
+	// metadata-affecting change.
+	nonloadablePaths *persistent.Set[PackagePath]
+
 	// parseModPromises keeps track of any parseModPromises for the snapshot.
 	// The promises need not refer to only the view's go.mod file.
 	parseModPromises *persistent.Map[protocol.DocumentURI, *memoize.Promise] // *memoize.Promise[parseModResult]
@@ -266,6 +274,7 @@ func (s *Snapshot) decref() {
 		s.modVulnPromises.Destroy()
 		s.modWhyPromises.Destroy()
 		s.unloadableFiles.Destroy()
+		s.nonloadablePaths.Destroy()
 		s.moduleUpgrades.Destroy()
 		s.vulns.Destroy()
 		s.done()
@@ -750,21 +759,85 @@ func (snapshot *Snapshot) NarrowestMetadataForFile(ctx context.Context, uri prot
 	return mps[0], nil
 }
 
-// NarrowestMetadataForPath returns metadata for the narrowest loaded package
-// (the one with the fewest files) with the given package path.
+// NarrowestMetadataForPath returns metadata for the narrowest package
+// (the one with the fewest files) with the given package path, loading it on
+// demand via [Snapshot.MetadataForPath] if not yet loaded.
 // The result may be a test variant, but never an intermediate test variant.
 //
 // If no package metadata is found, it returns an error wrapping
 // [ErrNoPackageMetadata].
 func (s *Snapshot) NarrowestMetadataForPath(ctx context.Context, pkgPath PackagePath) (*metadata.Package, error) {
-	meta, err := s.LoadMetadataGraph(ctx)
+	mps, err := s.MetadataForPath(ctx, pkgPath)
 	if err != nil {
 		return nil, err
 	}
-	if mp := meta.NarrowestForPath(pkgPath); mp != nil {
-		return mp, nil
+	for _, mp := range mps {
+		if !mp.IsIntermediateTestVariant() {
+			return mp, nil
+		}
 	}
 	return nil, fmt.Errorf("%w for package path %s", ErrNoPackageMetadata, pkgPath)
+}
+
+// MetadataForPath returns a new slice containing metadata for each package
+// with the given package path, ordered as in [metadata.Graph.ForPackagePath]
+// (non-test packages before test packages, and fewer CompiledGoFiles first).
+// The result may include tests and intermediate test variants.
+//
+// If no loaded package has pkgPath and pkgPath has not previously failed to
+// load, MetadataForPath attempts an offline load without tests (for example,
+// from the standard library or a module required or replaced by the workspace).
+// Callers that want only the already-loaded metadata graph without triggering
+// loads should query [metadata.Graph.ForPackagePath] (or NarrowestForPath /
+// WidestForPath) directly.
+//
+// It returns a nil slice and nil error if no package metadata is found.
+func (s *Snapshot) MetadataForPath(ctx context.Context, pkgPath PackagePath) ([]*metadata.Package, error) {
+	if err := s.awaitLoaded(ctx); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	mps := s.meta.ForPackagePath[pkgPath]
+	nonloadable := s.nonloadablePaths.Contains(pkgPath)
+	s.mu.Unlock()
+
+	if len(mps) == 0 && !nonloadable && isLoadablePackagePath(pkgPath) {
+		if err := s.load(ctx, NoNetwork, externalPackageLoadScope(pkgPath)); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if !errors.Is(err, errNoPackages) {
+				event.Error(ctx, "MetadataForPath", err)
+			}
+		}
+
+		s.mu.Lock()
+		mps = s.meta.ForPackagePath[pkgPath]
+		if len(mps) == 0 {
+			s.nonloadablePaths.Add(pkgPath)
+		}
+		s.mu.Unlock()
+	}
+
+	return slices.Clone(mps), nil
+}
+
+// isLoadablePackagePath reports whether pkgPath is a valid, single package path
+// safe to pass to go/packages for on-demand loading.
+func isLoadablePackagePath(pkgPath PackagePath) bool {
+	p := string(pkgPath)
+	if p == "" || build.IsLocalImport(p) || filepath.IsAbs(p) || strings.Contains(p, "...") || module.CheckImportPath(p) != nil {
+		return false
+	}
+	// Reject reserved go-list patterns (which pass module.CheckImportPath and
+	// would expand the entire stdlib, workspace, or dependency graph) and the
+	// non-importable builtin pseudo-package.
+	switch p {
+	case "all", "std", "cmd", "tool", "work", "builtin":
+		return false
+	}
+	return true
 }
 
 // MetadataForFile returns a new slice containing metadata for each
@@ -1387,10 +1460,10 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 					continue
 				}
 				files[i] = fh
-				// Build file-local declaration tables while fetching the first
-				// clean list. Coalesce identical files across sessions. A failed
-				// lookup leaves the usual lazy search path responsible for it.
-				if pc := s.view.parseCache; warmSymbols && pc != nil && pc.symbols != nil {
+				// Warm the module's declarations during the first clean load.
+				// Keep every dependency in the file map, but let a search that
+				// needs its symbols reuse any completed type-check parse.
+				if pc := s.view.parseCache; warmSymbols && s.view.root.Encloses(uri) && pc != nil && pc.symbols != nil {
 					if disk, ok := fh.(*diskFile); ok && disk.err == nil && strings.HasSuffix(string(uri), ".go") {
 						_, _ = pc.symbols.lookup(ctx, pc, disk)
 					}
@@ -1541,9 +1614,11 @@ func (s *Snapshot) reloadWorkspace(ctx context.Context) {
 
 	err := s.load(ctx, NoNetwork, scopes...)
 
-	// Unless the context was canceled, set "shouldLoad" to false for all
-	// of the metadata we attempted to load.
-	if !errors.Is(err, context.Canceled) {
+	// Unless the context was canceled or its deadline expired (for example,
+	// a time budget imposed by the caller), set "shouldLoad" to false for
+	// all of the metadata we attempted to load. Otherwise the load did not
+	// complete, so leave the packages marked for a later reload.
+	if ctx.Err() == nil {
 		s.clearShouldLoad(scopes...)
 		if err != nil {
 			event.Error(ctx, "reloading workspace", err, s.Labels()...)
@@ -1841,8 +1916,9 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		factyAnalysisKeys: s.factyAnalysisKeys.Clone(),
 		files:             s.files.clone(changedFiles),
 		workspacePackages: s.workspacePackages,
-		shouldLoad:        s.shouldLoad.Clone(),      // not cloneWithout: shouldLoad is cleared on loads
-		unloadableFiles:   s.unloadableFiles.Clone(), // not cloneWithout: typing in a file doesn't necessarily make it loadable
+		shouldLoad:        s.shouldLoad.Clone(),       // not cloneWithout: shouldLoad is cleared on loads
+		unloadableFiles:   s.unloadableFiles.Clone(),  // not cloneWithout: typing in a file doesn't necessarily make it loadable
+		nonloadablePaths:  s.nonloadablePaths.Clone(), // cleared on reinit or metadata-affecting edits
 		parseModPromises:  cloneWithout(s.parseModPromises, changedFiles, &needsDiagnosis),
 		parseWorkPromises: cloneWithout(s.parseWorkPromises, changedFiles, &needsDiagnosis),
 		parseVetPromises:  cloneWithout(s.parseVetPromises, changedFiles, &needsDiagnosis),
@@ -1965,6 +2041,7 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		// that follows this change completes. Files that are still unloadable
 		// are marked again by the next load that includes them.
 		result.unloadableFiles.Clear()
+		result.nonloadablePaths.Clear()
 	}
 
 	// directIDs keeps track of package IDs that have directly changed.
@@ -2009,6 +2086,7 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		if invalidateMetadata {
 			// If this is a metadata-affecting change, perhaps a reload will succeed.
 			result.unloadableFiles.Remove(uri)
+			result.nonloadablePaths.Clear()
 			needsDiagnosis = true
 		}
 

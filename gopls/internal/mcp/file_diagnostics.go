@@ -85,6 +85,10 @@ func (h *handler) diagnoseFile(ctx context.Context, snapshot *cache.Snapshot, ur
 
 	actionMap := make(map[key]*protocol.CodeAction)
 	for _, action := range actions {
+		// An action can also carry only a command, or an edit without changes.
+		if action.Edit == nil || len(action.Edit.DocumentChanges) == 0 {
+			continue
+		}
 		for _, d := range action.Diagnostics {
 			k := key{d.MessageString(), d.Range}
 			if alt, ok := actionMap[k]; !ok || !alt.IsPreferred && action.IsPreferred {
@@ -102,12 +106,20 @@ func (h *handler) diagnoseFile(ctx context.Context, snapshot *cache.Snapshot, ur
 	return diagnostics, fixes, nil
 }
 
+// summarizeDiagnostics writes positions that count from one, as the other tools,
+// the Go command and editors do. A failed import can be reported by the package
+// loader and by the type checker with the same text. It is written once.
 func summarizeDiagnostics(ctx context.Context, snapshot *cache.Snapshot, w *strings.Builder, diagnostics []*cache.Diagnostic, fixes map[*cache.Diagnostic]*protocol.CodeAction) error {
+	seen := make(map[string]bool)
 	for _, d := range diagnostics {
-		fmt.Fprintf(w, "%d:%d-%d:%d: [%s] %s\n", d.Range.Start.Line, d.Range.Start.Character, d.Range.End.Line, d.Range.End.Character, d.Severity, d.Message)
+		text := fmt.Sprintf("%d:%d-%d:%d: [%s] %s\n", d.Range.Start.Line+1, d.Range.Start.Character+1, d.Range.End.Line+1, d.Range.End.Character+1, d.Severity, d.Message)
+		if seen[text] {
+			continue
+		}
+		seen[text] = true
+		w.WriteString(text)
 
-		fix, ok := fixes[d]
-		if ok && fix.Edit != nil {
+		if fix, ok := fixes[d]; ok {
 			w.WriteString("Fix:\n")
 			if err := writeUnifiedDiff(ctx, snapshot, w, fix.Edit.DocumentChanges); err != nil {
 				return err

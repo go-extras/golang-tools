@@ -27,6 +27,7 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/gopls/internal/template"
+	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/work"
 	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
@@ -156,6 +157,7 @@ func (s *server) diagnoseChangedViews(ctx context.Context, modID uint64, lastCha
 			defer release()
 			defer wg.Done()
 			delay := diagnosticsDelay(snapshot.Options().DiagnosticsDelay, cause)
+			s.primeEditedPackage(ctx, snapshot, uris, cause, delay)
 			s.diagnoseSnapshot(ctx, snapshot, uris, delay)
 			s.modificationMu.Lock()
 
@@ -263,10 +265,33 @@ func (s *server) diagnoseSnapshot(ctx context.Context, snapshot *cache.Snapshot,
 	s.updateDiagnostics(ctx, snapshot, diagnostics, true)
 }
 
-func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI) (diagMap, error) {
-	ctx, done := event.Start(ctx, "server.diagnoseChangedFiles", snapshot.Labels()...)
-	defer done()
+// primeEditedPackage lets completion use the checked overlay before a
+// full workspace pass starts competing with it. With a nonzero delay the
+// existing first phase already checks the changed package. The normal
+// pass always runs and publishes all diagnostics, including errors.
+func (s *server) primeEditedPackage(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI, cause ModificationSource, delay time.Duration) {
+	if cause != FromDidChange || delay != 0 || len(uris) != 1 || !cache.SharingEnabled() || !snapshot.IsOpen(uris[0]) {
+		return
+	}
+	// Count this work against the same limit as the full pass. In
+	// particular, canceled type checks may still be holding a snapshot.
+	run, err := s.diagnosticsGate.enter(ctx)
+	if err != nil {
+		return
+	}
+	defer run.finish()
+	fh, err := snapshot.ReadFile(ctx, uris[0])
+	if err != nil || fh == nil || snapshot.FileKind(fh) != file.Go {
+		return
+	}
+	edited, _ := changedPackages(ctx, snapshot, uris)
+	for id := range edited {
+		_, _ = snapshot.TypeCheck(ctx, id)
+	}
+}
 
+// changedPackages selects the narrowest workspace package of each open file.
+func changedPackages(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI) (map[metadata.PackageID]*metadata.Package, error) {
 	toDiagnose := make(map[metadata.PackageID]*metadata.Package)
 	for _, uri := range uris {
 		// If the file is not open, don't diagnose its package.
@@ -312,6 +337,17 @@ func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []
 		if snapshot.IsWorkspacePackage(meta.ID) {
 			toDiagnose[meta.ID] = meta
 		}
+	}
+	return toDiagnose, nil
+}
+
+func diagnoseChangedFiles(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI) (diagMap, error) {
+	ctx, done := event.Start(ctx, "server.diagnoseChangedFiles", snapshot.Labels()...)
+	defer done()
+
+	toDiagnose, err := changedPackages(ctx, snapshot, uris)
+	if err != nil {
+		return nil, err
 	}
 	diags, err := snapshot.PackageDiagnostics(ctx, moremaps.KeySlice(toDiagnose)...)
 	if err != nil {
@@ -519,6 +555,10 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot, push bo
 		store("collecting compiler optimization details", compilerOptDetailsDiags, err)
 	})
 
+	if push && !s.keeper && len(toAnalyze) == 0 && ctx.Err() == nil {
+		snapshot.PrepareDependencyFacts(workspacePkgs)
+	}
+
 	// Package diagnostics and analysis diagnostics must both be computed and
 	// merged before they can be reported.
 	var pkgDiags, analysisDiags diagMap
@@ -624,6 +664,10 @@ func (s *server) compilerOptDetailsDiagnostics(ctx context.Context, snapshot *ca
 // This can be used for ensuring gopls publishes diagnostics after certain file
 // events.
 func (s *server) mustPublishDiagnostics(uri protocol.DocumentURI) {
+	if uri == "" {
+		bug.Reportf("mustPublishDiagnostics: empty URI")
+		return
+	}
 	s.diagnosticsMu.Lock()
 	defer s.diagnosticsMu.Unlock()
 
@@ -738,6 +782,10 @@ func (s *server) updateDiagnostics(ctx context.Context, snapshot *cache.Snapshot
 
 	seen := make(set.Set[protocol.DocumentURI])
 	for uri, diags := range diagnostics {
+		if uri == "" {
+			bug.Reportf("updateDiagnostics: empty URI for %d diagnostics", len(diags))
+			continue
+		}
 		f, ok := s.diagnostics[uri]
 		if !ok {
 			f = new(fileDiagnostics)
@@ -785,6 +833,10 @@ func (s *server) updateOrphanedFileDiagnostics(ctx context.Context, modID uint64
 	defer s.diagnosticsMu.Unlock()
 
 	for uri, diags := range diagnostics {
+		if uri == "" {
+			bug.Reportf("updateOrphanedFileDiagnostics: empty URI for %d diagnostics", len(diags))
+			continue
+		}
 		f, ok := s.diagnostics[uri]
 		if !ok {
 			f = new(fileDiagnostics)
@@ -827,6 +879,9 @@ func (s *server) updateOrphanedFileDiagnostics(ctx context.Context, modID uint64
 //
 // If the publication succeeds, it updates f.publishedHash and f.mustPublish.
 func (s *server) publishFileDiagnosticsLocked(ctx context.Context, views viewSet, uri protocol.DocumentURI, version int32, f *fileDiagnostics) error {
+	if uri == "" {
+		return bug.Errorf("publishFileDiagnosticsLocked: empty URI")
+	}
 	// We add a disambiguating suffix (e.g. " [darwin,arm64]") to
 	// each diagnostic that doesn't occur in the default view;
 	// see golang/go#65496.

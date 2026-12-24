@@ -9,6 +9,7 @@ import "golang.org/x/telemetry/counter"
 // Proposed counters for evaluating usage of Go MCP Server tools. These counters
 // increment when a user utilizes a specific Go MCP tool.
 var (
+	countGoCallHierarchyMCP    = counter.New("gopls/mcp-tool:go_call_hierarchy")
 	countGoContextMCP          = counter.New("gopls/mcp-tool:go_context")
 	countGoDiagnosticsMCP      = counter.New("gopls/mcp-tool:go_diagnostics")
 	countGoFileContextMCP      = counter.New("gopls/mcp-tool:go_file_context")
@@ -19,6 +20,7 @@ var (
 	countGoRenameSymbolMCP     = counter.New("gopls/mcp-tool:go_rename_symbol")
 	countGoSearchMCP           = counter.New("gopls/mcp-tool:go_search")
 	countGoSymbolReferencesMCP = counter.New("gopls/mcp-tool:go_symbol_references")
+	countGoSymbolSourceMCP     = counter.New("gopls/mcp-tool:go_symbol_source")
 	countGoWorkspaceMCP        = counter.New("gopls/mcp-tool:go_workspace")
 	countGoVulncheckMCP        = counter.New("gopls/mcp-tool:go_vulncheck")
 )

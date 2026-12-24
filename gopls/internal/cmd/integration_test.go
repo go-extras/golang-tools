@@ -26,9 +26,11 @@ package cmd_test
 // - Add tests for client-only commands: serve, help, api-json, licenses.
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -38,6 +40,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"golang.org/x/tools/gopls/internal/cmd"
 	"golang.org/x/tools/gopls/internal/debug"
 	"golang.org/x/tools/gopls/internal/protocol"
@@ -107,6 +110,8 @@ func TestSubcommandTelemetry(t *testing.T) {
 		{[]string{"definition"}, "gopls/subcommand:definition"},
 		{[]string{"inspect"}, "gopls/subcommand:inspect"},
 		{[]string{"references"}, "gopls/subcommand:references"},
+		{[]string{"lsp"}, ""},
+		{[]string{"lsp", "-input=-", "extra"}, "gopls/subcommand:lsp-input"},
 		{[]string{"remote", "debug", "a", "b"}, "gopls/subcommand:remote-debug"},
 		{[]string{"nosuchcmd"}, ""},
 		{[]string{"remote", "nosuchsubcmd"}, ""},
@@ -561,27 +566,161 @@ func TestImplementations(t *testing.T) {
 	t.Parallel()
 
 	tree := writeTree(t, `
--- a.go --
+-- go.mod --
+module example.com
+go 1.18
+
+-- a/a.go --
 package a
-import "fmt"
+
+type I interface {
+	M()
+}
+
 type T int
+
+func (T) M() {}
+
 func (T) String() string { return "" }
+
+-- a/stringer.go --
+package a
+
+import "fmt"
+
+var _ fmt.Stringer = T(0)
+
+type N struct{}
+
+-- b/b.go --
+package b
+
+type U struct{}
+
+func (*U) M() {}
 `)
 
 	// no arguments
 	{
 		res := gopls(t, tree, "implementation")
 		res.checkExit(false)
-		res.checkStderr("expects 1 argument")
+		res.checkStderr(regexp.QuoteMeta("implementation expects 1 argument (target), or 0 arguments with -pos"))
 	}
-	// T.String
+	// resolve target error
 	{
-		res := gopls(t, tree, "implementation", "a.go:4:10")
+		res := gopls(t, tree, "implementation", "example.com/c.I")
+		res.checkExit(false)
+		res.checkStderr("package not found: example.com/c")
+	}
+	// interface type: concrete implementations, ordered by location
+	{
+		res := gopls(t, tree, "implementation", "example.com/a.I")
 		res.checkExit(true)
-		// TODO(adonovan): extract and check the content of the reported ranges?
+		res.checkStdoutExactLinesContain(`a.go:7:6-7`, `b.go:3:6-7`)
+	}
+	// interface method
+	{
+		res := gopls(t, tree, "implementation", "example.com/a.I.M")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain(`a.go:9:10-11`, `b.go:5:11-12`)
+	}
+	// relative target query and -pkg flag
+	{
+		res := gopls(t, tree, "implementation", "-pkg=example.com/a", "I")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain("a.go:7:6-7", "b.go:3:6-7")
+	}
+	// -pos without a target
+	{
+		res := gopls(t, tree, "implementation", "-pos=a/a.go:3:6")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain("a.go:7:6-7", "b.go:3:6-7")
+	}
+	// concrete method: abstract methods it implements (including std lib)
+	{
+		res := gopls(t, tree, "implementation", "example.com/a.T.String")
+		res.checkExit(true)
 		// We use regexp '.' as an OS-agnostic path separator.
 		res.checkStdout("fmt.print.go:")     // fmt.Stringer.String
 		res.checkStdout("runtime.error.go:") // runtime.stringer.String
+	}
+	// no results: type with no methods
+	{
+		res := gopls(t, tree, "implementation", "example.com/a.N")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain("no implementations found")
+	}
+	// no results with -json: empty list
+	{
+		res := gopls(t, tree, "implementation", "-json", "example.com/a.N")
+		res.checkExit(true)
+		res.checkStdoutOmits("no implementations")
+		var got cmd.ImplementationsJSON
+		if res.toJSON(&got) && got.Implementations == nil {
+			t.Errorf("got nil implementations, want empty list: %s", res.stdout)
+		}
+		res.checkStdout(`"implementations": \[\]`)
+	}
+	// -limit caps results ordered by location
+	{
+		res := gopls(t, tree, "implementation", "-limit=1", "example.com/a.I")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain(`a.go:7:6-7`,
+			regexp.QuoteMeta("(showing 1 of 2 implementations)"))
+	}
+	// -limit that doesn't truncate prints no summary
+	{
+		res := gopls(t, tree, "implementation", "-limit=2", "example.com/a.I")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain(`a.go:7:6-7`, `b.go:3:6-7`)
+	}
+	// -limit with -json reports total
+	{
+		res := gopls(t, tree, "implementation", "-json", "-limit=1", "example.com/a.I")
+		res.checkExit(true)
+		var got cmd.ImplementationsJSON
+		if res.toJSON(&got) {
+			if len(got.Implementations) != 1 || got.Total != 2 {
+				t.Errorf("got %d implementations, total %d; want 1, 2: %s",
+					len(got.Implementations), got.Total, res.stdout)
+			}
+		}
+	}
+	// -context prints the declaration line of each result
+	{
+		res := gopls(t, tree, "implementation", "-context=1", "example.com/a.I.M")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain(
+			`a.go:9:10-11`, regexp.QuoteMeta("\t9: func (T) M() {}"), ``,
+			`b.go:5:11-12`, regexp.QuoteMeta("\t5: func (*U) M() {}"), ``)
+	}
+	// -context with -json
+	{
+		res := gopls(t, tree, "implementation", "-json", "-context=1", "-limit=1", "example.com/a.I")
+		res.checkExit(true)
+		var got cmd.ImplementationsJSON
+		if res.toJSON(&got) {
+			if len(got.Implementations) != 1 || got.Implementations[0].Context != "type T int" {
+				t.Errorf("unexpected implementations: %+v", got.Implementations)
+			}
+		}
+	}
+	// -json
+	{
+		res := gopls(t, tree, "implementation", "-json", "example.com/a.I")
+		res.checkExit(true)
+		var got cmd.ImplementationsJSON
+		if res.toJSON(&got) {
+			if len(got.Implementations) != 2 || got.Total != 2 {
+				t.Fatalf("got %d implementations, total %d; want 2, 2: %+v",
+					len(got.Implementations), got.Total, got)
+			}
+			for i, want := range []string{"a.go:7:6-7", "b.go:3:6-7"} {
+				if s := fmt.Sprint(got.Implementations[i].Location); !strings.HasSuffix(filepath.ToSlash(s), want) {
+					t.Errorf("implementation %d: got location %s, want suffix %s", i, s, want)
+				}
+			}
+		}
 	}
 }
 
@@ -790,6 +929,30 @@ func g() {
 		res := gopls(t, tree, "references", "-pos=a/a.go", "Foo")
 		res.checkExit(true)
 		res.checkStdout("a.go:9:2-5", "b.go:10:4-7")
+	}
+	// -pos without a positional target (at definition and call site)
+	{
+		res := gopls(t, tree, "references", "-pos=a/a.go:5:6")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain("a.go:9:2-5", "b.go:10:4-7")
+
+		res = gopls(t, tree, "references", "-declaration", "-pos=b/b.go:10:4")
+		res.checkExit(true)
+		res.checkStdoutExactLinesContain("a.go:5:6-9", "a.go:9:2-5", "b.go:10:4-7")
+	}
+	// -pos flag/argument conflict errors
+	{
+		res := gopls(t, tree, "references", "-pkg=example.com/a", "-pos=a/a.go:5:6")
+		res.checkExit(false)
+		res.checkStderr("cannot use -pkg with -pos")
+
+		res = gopls(t, tree, "references", "-pkg=example.com/a", "-pos=a/a.go", "Foo")
+		res.checkExit(false)
+		res.checkStderr("cannot use -pkg with -pos")
+
+		res = gopls(t, tree, "references", "-pos=a/a.go:5:6", "Foo", "Bar")
+		res.checkExit(false)
+		res.checkStderr(regexp.QuoteMeta("references with -pos expects 0 or 1 argument (target)"))
 	}
 	// -declaration flag includes declaration at a.go:5:6-9
 	{
@@ -1177,7 +1340,7 @@ const c = 0
 /*⇒7,keyword,[]*/package /*⇒1,namespace,[]*/a
 /*⇒4,keyword,[]*/func /*⇒1,function,[definition signature]*/f()
 /*⇒3,keyword,[]*/var /*⇒1,variable,[definition static number]*/v /*⇒3,type,[defaultLibrary number]*/int
-/*⇒5,keyword,[]*/const /*⇒1,variable,[definition readonly number]*/c = /*⇒1,number,[]*/0
+/*⇒5,keyword,[]*/const /*⇒1,variable,[definition readonly static number]*/c = /*⇒1,number,[]*/0
 `[1:]
 		if got != want {
 			t.Errorf("semtok: got <<%s>>, want <<%s>>", got, want)
@@ -1440,6 +1603,13 @@ const (
 	// Doc for C
 	C string = ""
 )
+
+-- a/b.go --
+package a
+
+func caller() {
+	someFunctionName()
+}
 `)
 
 	{ // no files
@@ -1460,6 +1630,41 @@ const (
 		res = gopls(t, tree, "inspect", "a/a.go:6:6")
 		res.checkExit(false)
 		res.checkStderr(regexp.QuoteMeta(`invalid target "a/a.go:6:6": expected a symbol (e.g. pkg.Symbol), not a file position`))
+	}
+	{ // -pos without a positional target (at definition and call site)
+		res := gopls(t, tree, "inspect", "-pos=a/a.go:6:6")
+		res.checkExit(true)
+		res.checkStdout(regexp.QuoteMeta("a.go:6:6-22"))
+		res.checkStdout("Doc for someFunctionName")
+		res.checkStdout(regexp.QuoteMeta("func someFunctionName()"))
+
+		// Inspecting a call site resolves to the callee's definition and source.
+		res = gopls(t, tree, "inspect", "-src", "-pos=a/b.go:4:2")
+		res.checkExit(true)
+		res.checkStdout(regexp.QuoteMeta("a.go:6:6-22"))
+		res.checkStdout("Doc for someFunctionName")
+		res.checkStdout(regexp.QuoteMeta("panic(a)"))
+	}
+	{ // -pos flag/argument conflict errors
+		res := gopls(t, tree, "inspect", "-pkg=example.com/a", "-pos=a/a.go:6:6")
+		res.checkExit(false)
+		res.checkStderr("cannot use -pkg with -pos")
+
+		res = gopls(t, tree, "inspect", "-pkg=example.com/a", "-pos=a/a.go", "someFunctionName")
+		res.checkExit(false)
+		res.checkStderr("cannot use -pkg with -pos")
+
+		res = gopls(t, tree, "inspect", "-pos=a/a.go:6:6", "someFunctionName", "extra")
+		res.checkExit(false)
+		res.checkStderr(regexp.QuoteMeta("inspect with -pos expects 0 or 1 argument (target)"))
+
+		res = gopls(t, tree, "inspect", "-pos=a/a.go")
+		res.checkExit(false)
+		res.checkStderr("-pos without a target symbol requires line:col or #offset coordinates")
+
+		res = gopls(t, tree, "inspect", "-pos=a/a.go:6:6-22")
+		res.checkExit(false)
+		res.checkStderr("-pos without a target symbol must be a single point, not a range")
 	}
 	{ // success
 		res := gopls(t, tree, "inspect", "example.com/a.someFunctionName")
@@ -2073,6 +2278,279 @@ func TestCommandLineErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLSPInput tests the 'lsp' subcommand (lsp.go).
+func TestLSPInput(t *testing.T) {
+	t.Parallel()
+
+	const files = `
+-- go.mod --
+module example.com
+go 1.18
+
+-- a.go --
+package a
+
+func Helper() {}
+
+func Caller() {
+	Helper()
+}
+`
+
+	t.Run("multi_message", func(t *testing.T) {
+		t.Parallel()
+		tree := writeTree(t, files)
+		aPath := filepath.Join(tree, "a.go")
+		origA := mustReadFile(t, aPath)
+		aURI := protocol.URIFromPath(aPath)
+		newPath := filepath.Join(tree, "new.go")
+		if err := os.WriteFile(newPath, nil, 0666); err != nil {
+			t.Fatal(err)
+		}
+		newURI := protocol.URIFromPath(newPath)
+
+		largeText := "package a\n" + strings.Repeat("// padding line for >64KiB test\n", 2500) + "func Large() {}\n"
+		didOpenParams, err := json.Marshal(protocol.DidOpenTextDocumentParams{
+			TextDocument: protocol.TextDocumentItem{
+				URI:        aURI,
+				LanguageID: "go",
+				Version:    1,
+				Text:       largeText,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		type wantLine struct {
+			contains []string
+			excludes []string
+		}
+		steps := []struct {
+			in  string
+			out []wantLine
+		}{
+			{in: fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":%s}`, didOpenParams)}, // >64 KiB didOpen overlay
+			{in: ""}, // blank line skipped
+			{ // CRLF + string ID
+				in:  fmt.Sprintf(`{"jsonrpc":"2.0","id":"sym-1","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":%q}}}`+"\r", aURI),
+				out: []wantLine{{contains: []string{`"id":"sym-1"`, `"Large"`}}},
+			},
+			{ // unimplemented method returns JSON-RPC MethodNotFound (-32601)
+				in:  fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"textDocument/declaration","params":{"textDocument":{"uri":%q},"position":{"line":0,"character":0}}}`, aURI),
+				out: []wantLine{{contains: []string{`"id":2`, `-32601`}}},
+			},
+			{ // handler error
+				in:  `{"jsonrpc":"2.0","id":3,"method":"workspace/executeCommand","params":{"command":"gopls.no_such_command"}}`,
+				out: []wantLine{{contains: []string{`"id":3`, `"error"`}}},
+			},
+			{ // omitted params
+				in:  `{"jsonrpc":"2.0","id":4,"method":"workspace/symbol"}`,
+				out: []wantLine{{contains: []string{`"id":4`}, excludes: []string{`"error"`}}},
+			},
+			{ // notification triggering workspace/applyEdit
+				in:  fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didCreateFiles","params":{"files":[{"uri":%q}]}}`, newURI),
+				out: []wantLine{{contains: []string{`"method":"workspace/applyEdit"`, `"id":"gopls-lsp:1"`}}},
+			},
+			{ // request triggering workspace/applyEdit before its own response
+				in: fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"workspace/executeCommand","params":{"command":"gopls.add_import","arguments":[{"ImportPath":"os","URI":%q}]}}`, aURI),
+				out: []wantLine{
+					{contains: []string{`"method":"workspace/applyEdit"`, `"id":"gopls-lsp:2"`}},
+					{contains: []string{`"id":5`}, excludes: []string{`"error"`}},
+				},
+			},
+		}
+
+		var inLines []string
+		var wantLines []wantLine
+		for _, s := range steps {
+			inLines = append(inLines, s.in)
+			wantLines = append(wantLines, s.out...)
+		}
+
+		// Deliberately omit trailing newline to cover EOF without '\n'.
+		inFile := filepath.Join(tree, "input.jsonl")
+		if err := os.WriteFile(inFile, []byte(strings.Join(inLines, "\n")), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		res := gopls(t, tree, "lsp", "-input="+inFile)
+		res.checkExit(true)
+
+		gotLines := strings.Split(strings.TrimSuffix(res.stdout, "\n"), "\n")
+		if len(gotLines) != len(wantLines) {
+			t.Fatalf("got %d stdout lines, want %d:\n%s", len(gotLines), len(wantLines), res.stdout)
+		}
+		for i, want := range wantLines {
+			got := gotLines[i]
+			for _, sub := range want.contains {
+				if !strings.Contains(got, sub) {
+					t.Errorf("line %d = %s, want substring %q", i, got, sub)
+				}
+			}
+			for _, sub := range want.excludes {
+				if strings.Contains(got, sub) {
+					t.Errorf("line %d = %s, unexpected substring %q", i, got, sub)
+				}
+			}
+		}
+		// applyEdit requests are printed to stdout without modifying files on disk.
+		checkContent(t, newPath, "")
+		checkContent(t, aPath, origA)
+	})
+
+	// Failing notification: prints line number to stderr, processes remaining lines, exits non-zero.
+	t.Run("failing_notification", func(t *testing.T) {
+		t.Parallel()
+		tree := writeTree(t, files)
+		aURI := protocol.URIFromPath(filepath.Join(tree, "a.go"))
+		input := strings.Join([]string{
+			`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":"not-an-object"}`,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":%q}}}`, aURI),
+		}, "\n") + "\n"
+		inFile := filepath.Join(tree, "input.jsonl")
+		if err := os.WriteFile(inFile, []byte(input), 0666); err != nil {
+			t.Fatal(err)
+		}
+		res := gopls(t, tree, "lsp", "-input="+inFile)
+		res.checkExit(false)
+		res.checkStderr(`line 1:`)
+		res.checkStdout(`"id":1`)
+	})
+
+	// -remote=auto parity with in-process execution.
+	t.Run("remote_parity", func(t *testing.T) {
+		t.Parallel()
+		needsAutoRemote(t)
+		tree := writeTree(t, files)
+		xdg := runtimeDir(t)
+		env := []string{"XDG_RUNTIME_DIR=" + xdg}
+		aURI := protocol.URIFromPath(filepath.Join(tree, "a.go"))
+		input := strings.Join([]string{
+			fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":2}]}}`, aURI),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":%q}}}`, aURI),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"textDocument/declaration","params":{"textDocument":{"uri":%q},"position":{"line":0,"character":0}}}`, aURI),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"workspace/executeCommand","params":{"command":"gopls.add_import","arguments":[{"ImportPath":"os","URI":%q}]}}`, aURI),
+		}, "\n") + "\n"
+		inFile := filepath.Join(tree, "input.jsonl")
+		if err := os.WriteFile(inFile, []byte(input), 0666); err != nil {
+			t.Fatal(err)
+		}
+		want := gopls(t, tree, "lsp", "-input="+inFile)
+		want.checkExit(true)
+		if want.stdout == "" {
+			t.Fatal("in-process stdout is empty")
+		}
+
+		got := goplsWithEnv(t, tree, env, "-remote=auto;lsp1", "-remote.listen.timeout="+listenTimeout, "lsp", "-input="+inFile)
+		got.checkExit(true)
+		if diff := cmp.Diff(want.stdout, got.stdout); diff != "" {
+			t.Errorf("-remote stdout mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	// Invalid lines and CLI argument errors.
+	t.Run("invalid_lines", func(t *testing.T) {
+		t.Parallel()
+		tree := writeTree(t, files)
+		aURI := protocol.URIFromPath(filepath.Join(tree, "a.go"))
+
+		res := gopls(t, tree, "lsp")
+		res.checkExit(false)
+		res.checkStderr(`-input`)
+
+		res = gopls(t, tree, "lsp", "-input=-", "extra")
+		res.checkExit(false)
+		res.checkStderr(`positional`)
+
+		for _, tc := range []struct {
+			name    string
+			line    string
+			wantErr string
+		}{
+			{"malformed_json", `{not json`, `invalid character`},
+			{"response", `{"jsonrpc":"2.0","id":1,"result":null}`, `unexpected JSON-RPC response`},
+			{"non_server_method", `{"jsonrpc":"2.0","id":1,"method":"workspace/applyEdit","params":{}}`, `unknown or non-server method`},
+			{"lifecycle_initialize", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, `lifecycle method`},
+			{"notification_with_id", fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, aURI), `is a notification`},
+			{"request_without_id", fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":%q}}}`, aURI), `is a request`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				inFile := filepath.Join(t.TempDir(), tc.name+".jsonl")
+				// Leading blank line verifies 1-based line numbering.
+				if err := os.WriteFile(inFile, []byte("\n"+tc.line+"\n"), 0666); err != nil {
+					t.Fatal(err)
+				}
+				res := gopls(t, tree, "lsp", "-input="+inFile)
+				res.checkExit(false)
+				res.checkStderr(`line 2:`, tc.wantErr)
+			})
+		}
+	})
+
+	// Streaming stdin pipe: write request 1, read response 1, then write request 2.
+	t.Run("streaming_stdin", func(t *testing.T) {
+		t.Parallel()
+		testenv.NeedsTool(t, "go")
+		tree := writeTree(t, files)
+		aURI := protocol.URIFromPath(filepath.Join(tree, "a.go"))
+
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "lsp", "-input=-")
+		cmd.Env = append(os.Environ(), "ENTRYPOINT=goplsMain", "GOPACKAGESDRIVER=off")
+		cmd.Dir = tree
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var waited bool
+		t.Cleanup(func() {
+			stdin.Close()
+			if !waited {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+			if t.Failed() && stderr.Len() > 0 {
+				t.Logf("gopls stderr:\n%s", stderr.String())
+			}
+		})
+
+		// Read each response before writing the next request to verify per-line flushing.
+		out := bufio.NewReader(stdoutPipe)
+		for _, id := range []int{1, 2} {
+			req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":%q}}}`+"\n", id, aURI)
+			if _, err := io.WriteString(stdin, req); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := out.ReadString('\n')
+			if err != nil {
+				t.Fatalf("reading response %d: %v", id, err)
+			}
+			if !strings.Contains(resp, fmt.Sprintf(`"id":%d`, id)) || !strings.Contains(resp, `"Helper"`) {
+				t.Errorf("response %d = %s, want id:%d with Helper", id, resp, id)
+			}
+		}
+
+		if err := stdin.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err = cmd.Wait()
+		waited = true
+		if err != nil {
+			t.Fatalf("gopls lsp exited with error: %v (stderr: %s)", err, stderr.String())
+		}
+	})
 }
 
 // -- test framework --

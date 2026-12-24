@@ -22,6 +22,15 @@ import (
 	"golang.org/x/tools/internal/modindex"
 )
 
+// UseExecutableHash lets a host that has already verified its own executable
+// supply the SHA-256 of those exact bytes before serving any sessions.
+// The digest is process-wide. The call returns false for a zero digest,
+// an earlier read error or a different identity already in use.
+// Without a digest the file cache reads the executable itself.
+func UseExecutableHash(sum [32]byte) bool {
+	return filecache.UseExecutableHash(sum)
+}
+
 // SetGoCommandStarter configures how the embedded engine starts Go SDK
 // commands. A nil hook restores os/exec for subsequent commands.
 func SetGoCommandStarter(start func(*exec.Cmd) (func() error, error)) {
@@ -101,6 +110,26 @@ func New() *Engine {
 // Returning false requests a fresh Go command.
 func (e *Engine) SetSourceVerifier(verify func(context.Context, string, string, string) (inputs, fence [32]byte, ok bool)) {
 	e.cache.SetSourceVerifier(verify)
+}
+
+// SetModuleVerifier enables source-list handoffs between sibling checkouts.
+// As with SetSourceVerifier, call it before serving any sessions. In
+// addition to the local identity and fence, the verifier reports a digest
+// for the SDK and module cache and an immutable checkout inventory. A nil
+// inventory permits only a same-checkout handoff. The reader accepts a
+// root and relative name and must reject unstable or non-regular input.
+// The cache authenticates the returned bytes against the inventory.
+func (e *Engine) SetModuleVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool), read func(context.Context, string, string) ([]byte, bool)) {
+	e.cache.SetModuleVerifier(verify, read)
+}
+
+// SetWorkspaceVerifier enables initial list handoffs for vendored go.work
+// workspaces. Install it before opening sessions. The function has the
+// SetModuleVerifier contract and must also prove that the workspace,
+// every local replacement and all participating modules are contained
+// in the checkout. The paths in the inventory are relative to its root.
+func (e *Engine) SetWorkspaceVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool)) {
+	e.cache.SetWorkspaceVerifier(verify)
 }
 
 // ServeLSP serves one LSP session over conn. It returns when the

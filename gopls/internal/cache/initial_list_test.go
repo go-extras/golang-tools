@@ -8,13 +8,31 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"golang.org/x/tools/gopls/internal/cache/symbols"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
+	"golang.org/x/tools/internal/gocommand"
 	"golang.org/x/tools/internal/testenv"
 )
+
+func requireListToolchain(t *testing.T, env *GoEnv) {
+	t.Helper()
+	version := gocommand.ParseGoVersionOutput(env.GoVersionOutput)
+	if version != "go1.27.4" && version != "go1.27.5" {
+		t.Skipf("initial list reuse requires Go 1.27.4 or 1.27.5, got %s", version)
+	}
+}
+
+func requireSiblingListRoot(t *testing.T, root protocol.DocumentURI) {
+	t.Helper()
+	if path := root.Path(); strings.ContainsAny(path, "@:=\n\r") || strings.Contains(path, "...") {
+		t.Skip("temporary directory cannot be used in a relocatable module query")
+	}
+}
 
 func TestInitialListHandoff(t *testing.T) {
 	testenv.NeedsTool(t, "go")
@@ -36,9 +54,7 @@ func TestInitialListHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env.GoVersion != 27 {
-		t.Skip("requires Go 1.27")
-	}
+	requireListToolchain(t, env)
 	c := New(nil)
 	var calls atomic.Int32
 	var generation atomic.Uint32
@@ -84,6 +100,7 @@ func TestInitialListHandoff(t *testing.T) {
 	}
 	fence.Add(1) // No input changed since publication.
 	consumer := open(false)
+	checkDeferredSymbols(t, c, donor, consumer)
 	packages, err := consumer.Symbols(ctx, "example.com/m")
 	if err != nil || len(packages) != 1 || len(packages[0].Symbols) != 1 ||
 		len(packages[0].Symbols[0]) != 1 || &packages[0].Symbols[0][0] != &table.data[0] {
@@ -114,6 +131,49 @@ func TestInitialListHandoff(t *testing.T) {
 	open(true)
 }
 
+// Both snapshots need complete file maps for watches even when no
+// request has asked for a dependency's symbols.
+func checkDeferredSymbols(t *testing.T, c *Cache, first, second *Snapshot) {
+	t.Helper()
+	for _, s := range []*Snapshot{first, second} {
+		dep := s.MetadataGraph().Packages["embed"]
+		if dep == nil || len(dep.CompiledGoFiles) == 0 {
+			t.Fatal("missing source for embed")
+		}
+		for _, uri := range dep.CompiledGoFiles {
+			s.mu.Lock()
+			fh, ok := s.files.get(uri)
+			s.mu.Unlock()
+			if !ok || fh == nil {
+				t.Fatalf("%v missing from the initial file map", uri)
+			}
+			if _, ok := c.symbols.recent.Get(fh.Identity().Hash); ok {
+				t.Fatalf("%v was indexed before a symbol query", uri)
+			}
+		}
+	}
+
+	lookup := func(s *Snapshot) *symbols.Symbol {
+		t.Helper()
+		pkgs, err := s.Symbols(t.Context(), "embed")
+		if err != nil || len(pkgs) != 1 {
+			t.Fatalf("Symbols(embed) returned %d packages, error %v", len(pkgs), err)
+		}
+		for _, table := range pkgs[0].Symbols {
+			for i := range table {
+				if table[i].Name == "FS" {
+					return &table[i]
+				}
+			}
+		}
+		t.Fatal("missing embed.FS")
+		return nil
+	}
+	if lookup(first) != lookup(second) {
+		t.Error("another view rebuilt the external declaration table")
+	}
+}
+
 func TestInitialListCoverage(t *testing.T) {
 	base := t.TempDir()
 	key := listKey{
@@ -138,13 +198,13 @@ func TestInitialListShutdown(t *testing.T) {
 	var lists initialLists
 	a, b := new(View), new(View)
 	key := listKey{root: "a"}
-	lists.put(a, key, nil)
+	lists.put(a, key, nil, listInventory{})
 	lists.forget(a)
-	lists.put(a, key, nil)
+	lists.put(a, key, nil, listInventory{})
 	if len(lists.byRoot) != 0 {
 		t.Fatal("retained a closed donor")
 	}
-	lists.put(b, key, nil)
+	lists.put(b, key, nil, listInventory{})
 	lists.forget(a)
 	if lists.byRoot[key.root].owner != b {
 		t.Fatal("closing an old view dropped another donor")

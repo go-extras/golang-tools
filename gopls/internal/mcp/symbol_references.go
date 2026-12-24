@@ -5,11 +5,14 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"regexp"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/tools/gopls/internal/cache"
@@ -22,8 +25,8 @@ import (
 // symbolReferencesParams defines the parameters for the "go_symbol_references"
 // tool.
 type symbolReferencesParams struct {
-	File   string `json:"file" jsonschema:"the absolute path to the file containing the symbol"`
-	Symbol string `json:"symbol" jsonschema:"the symbol or qualified symbol"`
+	Symbol string `json:"symbol" jsonschema:"the symbol, such as Foo, T.Method, T.Field or lib.T.Method. Without file, qualify it with its package name or path, such as lib.Foo or example.com/lib.T.Method, unless the name is unique"`
+	File   string `json:"file,omitempty" jsonschema:"the absolute path to a file that declares or uses the symbol. Omit it if you know only the name"`
 }
 
 // symbolReferencesHandler is the handler for the "go_symbol_references" tool.
@@ -31,20 +34,12 @@ type symbolReferencesParams struct {
 // locations.
 func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallToolRequest, params symbolReferencesParams) (*mcp.CallToolResult, any, error) {
 	countGoSymbolReferencesMCP.Inc()
-	fh, snapshot, release, err := h.fileOf(ctx, params.File)
+	snapshot, release, loc, others, err := h.findSymbol(ctx, params.File, params.Symbol)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer release()
 
-	if snapshot.FileKind(fh) != file.Go {
-		return nil, nil, fmt.Errorf("can't provide references for non-Go files")
-	}
-
-	loc, err := symbolLocation(ctx, snapshot, fh.URI(), params.Symbol)
-	if err != nil {
-		return nil, nil, err
-	}
 	declFH, err := snapshot.ReadFile(ctx, loc.URI)
 	if err != nil {
 		return nil, nil, err
@@ -53,15 +48,98 @@ func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallTool
 	if err != nil {
 		return nil, nil, err
 	}
+	note := ""
+	if len(others) > 0 {
+		note = "Other symbols have the same name. Their references are not listed:" + listNamed(snapshot.Folder().Path(), others) + "\n"
+	}
+	if wantsBrief(req) && len(refs) > 0 {
+		return textResult(briefReferences(ctx, snapshot, refs) + throughInterfaces(ctx, snapshot, loc) + note), nil, nil
+	}
 	formatted, err := formatReferences(ctx, snapshot, refs)
+	if err == nil && note != "" {
+		formatted.Content = append(formatted.Content, &mcp.TextContent{Text: note})
+	}
 	return formatted, nil, err
+}
+
+// throughInterfaces says that the references of a method include its uses
+// through interfaces. An agent that does not know it searches the text for them.
+func throughInterfaces(ctx context.Context, snapshot *cache.Snapshot, loc protocol.Location) string {
+	if cur, _, ok := referenceCursor(ctx, snapshot, loc); ok {
+		switch _, kind := declarationName("", cur); kind {
+		case methodDeclaration:
+			return "Uses through interfaces of the workspace are included.\n"
+		case interfaceMethodDeclaration:
+			return "Uses of its implementations in the workspace are included.\n"
+		}
+	}
+	return ""
+}
+
+// findSymbol is like findSymbols for a symbol that must have one meaning.
+func (h *handler) findSymbol(ctx context.Context, path, symbol string) (_ *cache.Snapshot, release func(), loc protocol.Location, others []named, err error) {
+	snapshot, release, found, others, err := h.findSymbols(ctx, path, symbol)
+	if err != nil {
+		return nil, nil, loc, nil, err
+	}
+	if len(found) > 1 {
+		defer release()
+		return nil, nil, loc, nil, ambiguousError(snapshot.Folder().Path(), symbol, found)
+	}
+	return snapshot, release, found[0].loc, others, nil
+}
+
+// findSymbols returns the declarations that a symbol can mean, at least one,
+// and the snapshot that has them. The path of a file can be empty. The symbol
+// can also belong to a package that the file does not import.
+func (h *handler) findSymbols(ctx context.Context, path, symbol string) (_ *cache.Snapshot, release func(), found, others []named, err error) {
+	symbol = plainReceiver(strings.TrimSpace(symbol))
+	if path != "" {
+		fh, snapshot, release, err := h.fileOf(ctx, path)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if snapshot.FileKind(fh) != file.Go {
+			release()
+			return nil, nil, nil, nil, fmt.Errorf("can't look up symbols in non-Go files")
+		}
+		loc, err := symbolInFile(ctx, snapshot, fh.URI(), symbol)
+		if err == nil {
+			return snapshot, release, []named{{name: symbol, loc: loc}}, nil, nil
+		}
+		// The first error says more about the file.
+		found, others, byName := symbolsByName(ctx, snapshot, symbol)
+		if byName != nil || len(found) > 1 {
+			release()
+			return nil, nil, nil, nil, err
+		}
+		return snapshot, release, found, others, nil
+	}
+
+	err = fmt.Errorf("no active builds")
+	for _, view := range h.session.Views() {
+		snapshot, release, viewErr := view.Snapshot()
+		if viewErr != nil {
+			continue // snapshot is shutting down
+		}
+		found, others, viewErr := symbolsByName(ctx, snapshot, symbol)
+		if viewErr == nil {
+			return snapshot, release, found, others, nil
+		}
+		release()
+		err = viewErr
+		if _, missing := errors.AsType[*noSymbolError](viewErr); !missing {
+			break
+		}
+	}
+	return nil, nil, nil, nil, err
 }
 
 // symbolLocation returns the protocol.Location of the given symbol within the file uri, or an error if it cannot be located.
 func symbolLocation(ctx context.Context, snapshot *cache.Snapshot, uri protocol.DocumentURI, symbol string) (protocol.Location, error) {
 	// Parse and extract names before type checking, to fail fast in the case of
 	// invalid inputs.
-	e, err := parser.ParseExpr(symbol)
+	e, err := parser.ParseExpr(plainReceiver(symbol))
 	if err != nil {
 		return protocol.Location{}, fmt.Errorf("\"symbol\" failed to parse: %v", err)
 	}
@@ -163,4 +241,12 @@ func resolveSymbol(path []string, pkg *cache.Package, pgf *parsego.File) (types.
 		return target, nil
 	}
 	panic("unreachable")
+}
+
+var receiverPattern = regexp.MustCompile(`\(\*?([\pL\pN_./-]+)\)\.`)
+
+// plainReceiver turns the method names that tools print, such as (*T).Method,
+// into the form that they accept, T.Method.
+func plainReceiver(symbol string) string {
+	return receiverPattern.ReplaceAllString(symbol, "$1.")
 }
