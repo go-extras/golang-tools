@@ -37,7 +37,13 @@ func (h *handler) renameSymbolHandler(ctx context.Context, req *mcp.CallToolRequ
 	if err != nil {
 		return nil, nil, err
 	}
-	changes, err := golang.Rename(ctx, snapshot, fh, loc.Range, params.NewName)
+	// The range is one of the file with the declaration, which can be another
+	// one than the file of the call.
+	declFH, err := snapshot.ReadFile(ctx, loc.URI)
+	if err != nil {
+		return nil, nil, err
+	}
+	changes, err := golang.Rename(ctx, snapshot, declFH, loc.Range, params.NewName)
 	if err != nil {
 		return nil, nil, err
 	}
