@@ -2,7 +2,7 @@ name: Shared engine
 
 on:
   pull_request:
-    branches: [goplsd/v0.25.0]
+    branches: [goplsd/v0.25.0, goplsd/master]
 
 permissions:
   contents: read
