@@ -35,13 +35,16 @@ func (h *handler) referencesHandler(ctx context.Context, req *mcp.CallToolReques
 	if err != nil {
 		return nil, nil, err
 	}
-	formatted, err := formatReferences(ctx, snapshot, refs)
-	return formatted, nil, err
+	text, err := formatReferences(ctx, snapshot, refs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return textResult(text), nil, nil
 }
 
-func formatReferences(ctx context.Context, snapshot *cache.Snapshot, refs []protocol.Location) (*mcp.CallToolResult, error) {
+func formatReferences(ctx context.Context, snapshot *cache.Snapshot, refs []protocol.Location) (string, error) {
 	if len(refs) == 0 {
-		return nil, fmt.Errorf("no references found")
+		return "", fmt.Errorf("no references found")
 	}
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "The object has %v references. Their locations are listed below\n", len(refs))
@@ -73,7 +76,7 @@ func formatReferences(ctx context.Context, snapshot *cache.Snapshot, refs []prot
 		seen[r.URI] = true
 		builder.WriteString("\n")
 	}
-	return textResult(builder.String()), nil
+	return builder.String(), nil
 }
 
 // referenceContext describes the declaration around a reference, or returns ""

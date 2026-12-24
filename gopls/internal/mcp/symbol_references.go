@@ -25,41 +25,97 @@ import (
 // symbolReferencesParams defines the parameters for the "go_symbol_references"
 // tool.
 type symbolReferencesParams struct {
-	Symbol string `json:"symbol" jsonschema:"the symbol, such as Foo, T.Method, T.Field or lib.T.Method. Without file, qualify it with its package name or path, such as lib.Foo or example.com/lib.T.Method, unless the name is unique"`
+	Symbol string `json:"symbol" jsonschema:"the symbol, such as Foo, T.Method, T.Field or lib.T.Method, or several of them, such as Foo|T.Method. Without file, qualify it with its package name or path, such as lib.Foo or example.com/lib.T.Method, unless the name is unique"`
 	File   string `json:"file,omitempty" jsonschema:"the absolute path to a file that declares or uses the symbol. Omit it if you know only the name"`
 }
 
 // symbolReferencesHandler is the handler for the "go_symbol_references" tool.
-// It finds all references to the requested symbol and describes their
-// locations.
+// It finds all references to the requested symbols and describes their
+// locations. A symbol without an answer does not hide the others.
 func (h *handler) symbolReferencesHandler(ctx context.Context, req *mcp.CallToolRequest, params symbolReferencesParams) (*mcp.CallToolResult, any, error) {
 	countGoSymbolReferencesMCP.Inc()
-	snapshot, release, loc, others, err := h.findSymbol(ctx, params.File, params.Symbol)
+	symbols := alternatives(params.Symbol)
+	var tooMany []string
+	if len(symbols) > briefMaxQueries {
+		symbols, tooMany = symbols[:briefMaxQueries], symbols[briefMaxQueries:]
+	}
+	list := referenceList{brief: wantsBrief(req), symbols: len(symbols)}
+	if len(symbols) == 1 {
+		if err := h.listReferences(ctx, &list, params.File, symbols[0], ""); err != nil {
+			return nil, nil, err
+		}
+		return list.result(), nil, nil
+	}
+	var failed []error
+	for _, symbol := range symbols {
+		if err := h.listReferences(ctx, &list, params.File, symbol, symbol+": "); err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			err = fmt.Errorf("%s: %w", symbol, err)
+			failed = append(failed, err)
+			list.texts = append(list.texts, err.Error()+"\n")
+		}
+	}
+	if len(failed) == len(symbols) {
+		return nil, nil, errors.Join(failed...)
+	}
+	if len(tooMany) > 0 {
+		list.texts = append(list.texts, fmt.Sprintf("Not looked up, because one call takes %d symbols: %s\n", briefMaxQueries, strings.Join(tooMany, ", ")))
+	}
+	return list.result(), nil, nil
+}
+
+// A referenceList is an answer with the references of one or more symbols.
+type referenceList struct {
+	brief   bool
+	symbols int    // They share the limits of a brief answer.
+	root    string // the directory that the answer has named
+	texts   []string
+}
+
+func (list *referenceList) result() *mcp.CallToolResult {
+	if list.brief {
+		return textResult(strings.Join(list.texts, ""))
+	}
+	result := new(mcp.CallToolResult)
+	for _, text := range list.texts {
+		result.Content = append(result.Content, &mcp.TextContent{Text: text})
+	}
+	return result
+}
+
+// listReferences adds the references of one symbol after a label.
+func (h *handler) listReferences(ctx context.Context, list *referenceList, path, symbol, label string) error {
+	snapshot, release, loc, others, err := h.findSymbol(ctx, path, symbol)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	defer release()
 
 	declFH, err := snapshot.ReadFile(ctx, loc.URI)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	refs, err := golang.References(ctx, snapshot, declFH, loc.Range, true)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	note := ""
+	root := snapshot.Folder().Path()
+	if list.brief && len(refs) > 0 {
+		list.texts = append(list.texts, label+briefReferences(ctx, snapshot, refs, list.symbols, root != list.root)+throughInterfaces(ctx, snapshot, loc))
+		list.root = root
+	} else {
+		text, err := formatReferences(ctx, snapshot, refs)
+		if err != nil {
+			return err
+		}
+		list.texts = append(list.texts, label+text)
+	}
 	if len(others) > 0 {
-		note = "Other symbols have the same name. Their references are not listed:" + listNamed(snapshot.Folder().Path(), others) + "\n"
+		list.texts = append(list.texts, "Other symbols have the same name. Their references are not listed:"+listNamed(root, others)+"\n")
 	}
-	if wantsBrief(req) && len(refs) > 0 {
-		return textResult(briefReferences(ctx, snapshot, refs) + throughInterfaces(ctx, snapshot, loc) + note), nil, nil
-	}
-	formatted, err := formatReferences(ctx, snapshot, refs)
-	if err == nil && note != "" {
-		formatted.Content = append(formatted.Content, &mcp.TextContent{Text: note})
-	}
-	return formatted, nil, err
+	return nil
 }
 
 // throughInterfaces says that the references of a method include its uses

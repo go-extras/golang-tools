@@ -471,7 +471,8 @@ field or method.
 The symbol is enough if you know only the name, as in {"symbol": "Foo"},
 {"symbol": "T.Method"} or {"symbol": "lib.T.Field"}. If several symbols have
 the name, the answer lists them, and you can qualify it with a package path,
-as in {"symbol": "example.com/lib.T.Method"}.
+as in {"symbol": "example.com/lib.T.Method"}. {"symbol": "Foo|T.Method"} finds
+the references of both.
 
 With a file, the symbol means what it means there: "Foo" is declared in the
 package of the file, and "lib.Foo" comes from a package that it imports. This
