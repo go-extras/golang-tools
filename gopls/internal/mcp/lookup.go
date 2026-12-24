@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -23,7 +24,11 @@ import (
 // This file finds declarations by the names that agents write. An agent
 // knows the name of a symbol, but often not its file.
 
-const lookupMaxShown = 40 // declarations in a message
+const (
+	lookupMaxShown   = 40 // declarations in a message
+	lookupMaxSimilar = 5  // names in the answer for one that does not exist
+	lookupMinSimilar = 3  // bytes of a name, because a shorter one is a part of too many
+)
 
 // workspacePackages returns the packages of the workspace that have Go files,
 // test variants last.
@@ -311,9 +316,88 @@ func symbolsByName(ctx context.Context, snapshot *cache.Snapshot, symbol string)
 		}
 	}
 	if len(found) == 0 {
-		return nil, nil, &noSymbolError{symbol}
+		return nil, nil, &noSymbolError{symbol, snapshot.Folder().Path(), index.similar(symbol)}
 	}
 	return found, nil, nil
+}
+
+// similar returns the declarations whose name contains the last element of the
+// symbol, without regard to case. The closest names are first, and those in
+// test files last. If there are none, it returns those outside of tests that
+// contain all words of the symbol, such as FileLink for LinkFile.
+func (x *nameIndex) similar(symbol string) []named {
+	words := nameWords(symbol[strings.LastIndexByte(symbol, '.')+1:])
+	qualifier, want := "", strings.ToLower(symbol)
+	if i := strings.LastIndexByte(want, '.'); i >= 0 {
+		qualifier, want = want[:i], want[i+1:]
+		qualifier = qualifier[strings.LastIndexAny(qualifier, "./")+1:]
+	}
+	if len(want) < lookupMinSimilar {
+		return nil
+	}
+	last := func(name string) string { return strings.ToLower(name[strings.LastIndexByte(name, '.')+1:]) }
+	inTest := func(n named) bool { return strings.HasSuffix(string(n.loc.URI), "_test.go") }
+	var found []named
+	for i := range x.packages {
+		found = append(found, x.declared(i, func(s string) bool { return strings.Contains(last(s), want) })...)
+	}
+	if len(found) == 0 && len(words) > 1 {
+		for i := range x.packages {
+			found = append(found, x.declared(i, func(s string) bool {
+				name := last(s)
+				return !slices.ContainsFunc(words, func(word string) bool { return !strings.Contains(name, word) })
+			})...)
+		}
+		found = slices.DeleteFunc(found, inTest)
+	}
+	found = distinct(found)
+
+	distance := func(n named) int {
+		d := 0
+		if inTest(n) {
+			d += 4
+		}
+		if last(n.name) != want {
+			d += 2
+		}
+		if qualifier != "" && !slices.Contains(strings.Split(strings.ToLower(string(n.pkg.Name)+"."+n.name), "."), qualifier) {
+			d++
+		}
+		return d
+	}
+	slices.SortFunc(found, func(a, b named) int {
+		return cmp.Or(
+			cmp.Compare(distance(a), distance(b)),
+			cmp.Compare(len(last(a.name)), len(last(b.name))),
+			cmp.Compare(a.name, b.name),
+			protocol.CompareLocation(a.loc, b.loc),
+		)
+	})
+	return found
+}
+
+// nameWords splits a name such as parseHTTPHeader into parse, http and header.
+func nameWords(name string) []string {
+	var words []string
+	runes := []rune(name)
+	start := 0
+	add := func(end int) {
+		if start < end {
+			words = append(words, strings.ToLower(string(runes[start:end])))
+		}
+		start = end
+	}
+	for i, r := range runes {
+		switch {
+		case r == '_':
+			add(i)
+			start = i + 1
+		case unicode.IsUpper(r) && i > 0 && (!unicode.IsUpper(runes[i-1]) || i+1 < len(runes) && unicode.IsLower(runes[i+1])):
+			add(i)
+		}
+	}
+	add(len(runes))
+	return words
 }
 
 func ambiguousError(root, symbol string, found []named) error {
@@ -321,10 +405,30 @@ func ambiguousError(root, symbol string, found []named) error {
 }
 
 // A noSymbolError says that no package of the workspace declares a symbol.
-type noSymbolError struct{ symbol string }
+type noSymbolError struct {
+	symbol  string
+	root    string
+	similar []named // the closest first
+}
 
 func (e *noSymbolError) Error() string {
-	return fmt.Sprintf("no symbol %s in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names", e.symbol)
+	text := fmt.Sprintf("no symbol %s in the workspace or in a package that it imports. ", e.symbol)
+	if names := e.similarNames(); names != "" {
+		return text + names
+	}
+	return text + "Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names"
+}
+
+// similarNames lists the closest names, or returns "" if there are none.
+func (e *noSymbolError) similarNames() string {
+	if len(e.similar) == 0 {
+		return ""
+	}
+	text := "Similar names:" + listNamed(e.root, e.similar[:min(len(e.similar), lookupMaxSimilar)])
+	if more := len(e.similar) - lookupMaxSimilar; more > 0 {
+		text += fmt.Sprintf("\n- %d more, which go_search finds", more)
+	}
+	return text
 }
 
 func listNamed(root string, found []named) string {

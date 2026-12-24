@@ -171,6 +171,9 @@ func (h *handler) findSymbols(ctx context.Context, path, symbol string) (_ *cach
 		found, others, byName := symbolsByName(ctx, snapshot, symbol)
 		if byName != nil || len(found) > 1 {
 			release()
+			if missing, ok := errors.AsType[*noSymbolError](byName); ok && len(missing.similar) > 0 {
+				err = fmt.Errorf("%w. %s", err, missing.similarNames())
+			}
 			return nil, nil, nil, nil, err
 		}
 		return snapshot, release, found, others, nil

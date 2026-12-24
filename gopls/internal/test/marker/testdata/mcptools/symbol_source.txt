@@ -29,6 +29,8 @@ go 1.23
 //@mcptool("go_symbol_source", `{"symbols":["nowhere", "Many"]}`, output=nothing)
 //@mcptool("go_symbol_source", `{"file":"$WORKDIR/c/c.go","symbols":["Same", "near.Far"]}`, output=file)
 //@mcptool("go_symbol_source", `{"symbols":[]}`, output=empty)
+//@mcptool("go_symbol_source", `{"symbols":["clos"]}`, output=similar)
+//@mcptool("go_symbol_source", `{"file":"$WORKDIR/c/c.go","symbols":["Man"]}`, output=similarInFile)
 
 -- a/a.go --
 package a
@@ -220,3 +222,14 @@ func Far() {}
 
 -- @empty --
 no symbols. Name at least one, as in {"symbols": ["T.Method"]}
+-- @similar --
+no symbol clos in the workspace or in a package that it imports. Similar names:
+- a.Closer.Close a/a.go:14
+- a.T.Close a/a.go:19
+- a.Closer a/a.go:13
+-- @similarInFile --
+failed to resolve name "Man". Similar names:
+- b.A.Many b/b.go:10
+- b.B.Many b/b.go:12
+- c.C.Many c/c.go:7
+- a.T.Many a/more.go:3
