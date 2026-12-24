@@ -230,8 +230,9 @@ type briefReference struct {
 	text  string
 }
 
-// briefReferences lists references by file, tests last.
-func briefReferences(ctx context.Context, snapshot *cache.Snapshot, refs []protocol.Location) string {
+// briefReferences lists references by file, tests last. The answer has room
+// for as many symbols, and names the root of the paths if asked to.
+func briefReferences(ctx context.Context, snapshot *cache.Snapshot, refs []protocol.Location, symbols int, nameRoot bool) string {
 	byFile := make(map[protocol.DocumentURI][]briefReference)
 	var files []protocol.DocumentURI
 	for _, ref := range refs {
@@ -253,7 +254,7 @@ func briefReferences(ctx context.Context, snapshot *cache.Snapshot, refs []proto
 	slices.SortStableFunc(files, func(a, b protocol.DocumentURI) int {
 		return cmp.Compare(btoi(isTestFile(a)), btoi(isTestFile(b)))
 	})
-	return formatBriefReferences(snapshot.Folder().Path(), files, byFile)
+	return formatBriefReferences(snapshot.Folder().Path(), files, byFile, symbols, nameRoot)
 }
 
 func btoi(b bool) int {
@@ -263,23 +264,28 @@ func btoi(b bool) int {
 	return 0
 }
 
-func formatBriefReferences(root string, files []protocol.DocumentURI, byFile map[protocol.DocumentURI][]briefReference) string {
+func formatBriefReferences(root string, files []protocol.DocumentURI, byFile map[protocol.DocumentURI][]briefReference, symbols int, nameRoot bool) string {
 	total := 0
 	for _, refs := range byFile {
 		total += len(refs)
 	}
+	maxLines, maxNumbers := briefMaxReferences/symbols, briefMaxNumbers/symbols
 	var b strings.Builder
-	fmt.Fprintf(&b, "References: %d in %d files, with the declaration. Paths are relative to %s\n", total, len(files), filepath.ToSlash(root))
-	if total > briefMaxReferences {
-		fmt.Fprintf(&b, "The source line is shown for about %d of them, the others have only their line numbers.\n", briefMaxReferences)
+	fmt.Fprintf(&b, "References: %d in %d files, with the declaration.", total, len(files))
+	if nameRoot {
+		fmt.Fprintf(&b, " Paths are relative to %s", filepath.ToSlash(root))
 	}
-	if total > briefMaxReferences+briefMaxNumbers {
+	b.WriteString("\n")
+	if total > maxLines {
+		fmt.Fprintf(&b, "The source line is shown for about %d of them, the others have only their line numbers.\n", maxLines)
+	}
+	if total > maxLines+maxNumbers {
 		b.WriteString("The files at the end have only the number of their references.\n")
 	}
-	left, numbers := briefMaxReferences, briefMaxNumbers
+	left, numbers := maxLines, maxNumbers
 	for _, file := range files {
 		refs := byFile[file]
-		if left < len(refs) && left < briefMaxReferences {
+		if left < len(refs) && left < maxLines {
 			left = 0
 		}
 		if left == 0 {
