@@ -138,6 +138,10 @@ a/a.go:8-11
 	}
 ```
 
+a/a.go:8-11
+Methods in a.go: Close:19
+Methods in more.go: Many:3, String:5
+
 a/a.go:3-5
 ```go
 // New returns a T.
