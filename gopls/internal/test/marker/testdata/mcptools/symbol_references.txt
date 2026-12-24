@@ -44,6 +44,13 @@ replace example.org/ext v0.0.0 => ./ext
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"Same"}`, output=bSame, brief=true)
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"nowhere"}`, output=nowhere)
 
+// Several symbols have one answer, also if some of them are wrong.
+//@mcptool("go_symbol_references", `{"symbol":"a.Foo|job.Run|a.Missing|Mixed"}`, output=several, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"T.Bar\\|nowhere"}`, output=severalLong)
+//@mcptool("go_symbol_references", `{"symbol":"Foo|Foo"}`, output=aFooBrief, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"a.Missing|Same"}`, output=noneOfSeveral)
+//@mcptool("go_symbol_references", `{"symbol":"Foo|n1|n2|n3|n4|n5|n6|n7|n8|n9|Mixed|job.Run"}`, output=tooMany, brief=true)
+
 -- a/a.go --
 package a
 
@@ -183,3 +190,51 @@ b/b.go
 no symbol a.Missing in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
 -- @nowhere --
 failed to resolve name "nowhere"
+-- @several --
+a.Foo: References: 3 in 2 files, with the declaration. Paths are relative to $WORKDIR
+a/a.go
+	3 declaration: func Foo() {}
+	6 in callFoo: Foo()
+b/b.go
+	6 in callFoo: a.Foo()
+job.Run: References: 2 in 1 files, with the declaration.
+c/c.go
+	9 declaration: func (j job) Run() { println(j.name) }
+	14 in start: r.Run()
+Uses through interfaces of the workspace are included.
+a.Missing: no symbol a.Missing in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+Mixed: References: 1 in 1 files, with the declaration.
+c/c.go
+	20 declaration: func Mixed() {}
+Other symbols have the same name. Their references are not listed:
+- c.other.Mixed c/c.go:22
+-- @severalLong --
+T.Bar: The object has 1 references. Their locations are listed below
+Reference 1
+Located in the file: $WORKDIR/a/a.go
+The reference is located on line 11, which has content `func (T) Bar() {}`
+The reference is the declaration of method T.Bar of package example.com/a
+
+nowhere: no symbol nowhere in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+-- @noneOfSeveral --
+a.Missing: no symbol a.Missing in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+Same: Same is ambiguous. Qualify it with the package path and the type, or set file:
+- b.Same b/b.go:9
+- c.Same c/c.go:18
+-- @tooMany --
+Foo: References: 3 in 2 files, with the declaration. Paths are relative to $WORKDIR
+a/a.go
+	3 declaration: func Foo() {}
+	6 in callFoo: Foo()
+b/b.go
+	6 in callFoo: a.Foo()
+n1: no symbol n1 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n2: no symbol n2 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n3: no symbol n3 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n4: no symbol n4 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n5: no symbol n5 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n6: no symbol n6 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n7: no symbol n7 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n8: no symbol n8 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n9: no symbol n9 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+Not looked up, because one call takes 10 symbols: Mixed, job.Run
