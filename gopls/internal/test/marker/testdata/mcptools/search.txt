@@ -19,6 +19,8 @@ go 1.21
 //@mcptool("go_search", `{"query": "inATest"}`, output=queryBrief, brief=true)
 //@mcptool("go_search", `{"query": "absent"}`, output=absentBrief, brief=true)
 //@mcptool("go_search", `{"query": "xyz"}`, output=xyzBrief, brief=true)
+//@mcptool("go_search", `{"query": "absent|only|Bar"}`, output=namesBrief, brief=true)
+//@mcptool("go_search", `{"query": "absent|baz"}`, output=baz)
 
 -- main.go --
 package main
@@ -114,5 +116,13 @@ Left out: _test.go files. Set include_tests to search them.
 Symbols that contain the query, the best first. Paths are relative to $WORKDIR
 	helperXyz (function) b/only_test.go:5
 Left out: 1 that match only roughly.
+-- @namesBrief --
+absent: No symbols found.
+only: Symbols that contain the query, the best first. Paths are relative to $WORKDIR
+	only (function) b/only.go:3
+Bar: Symbols that contain the query, the best first.
+	Bar (constant) a/a.go:5
+Left out: 2 that match only roughly.
+Left out: _test.go files. Set include_tests to search them.
 -- @absentBrief --
 No symbols found.

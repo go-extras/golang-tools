@@ -14,7 +14,7 @@ import (
 )
 
 type searchParams struct {
-	Query        string `json:"query" jsonschema:"the fuzzy search query to use for matching symbols"`
+	Query        string `json:"query" jsonschema:"the fuzzy search query to use for matching symbols, or several of them, such as Open|Close"`
 	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"also search _test.go files if the answer says that they are left out"`
 }
 
@@ -27,11 +27,13 @@ func (h *handler) searchHandler(ctx context.Context, req *mcp.CallToolRequest, p
 	if wantsBrief(req) {
 		return h.briefSearch(ctx, params)
 	}
-	syms, err := h.lspServer.Symbol(ctx, &protocol.WorkspaceSymbolParams{
-		Query: params.Query,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to execute symbol query: %v", err)
+	var syms []protocol.SymbolInformation
+	for _, query := range alternatives(query) {
+		found, err := h.lspServer.Symbol(ctx, &protocol.WorkspaceSymbolParams{Query: query})
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to execute symbol query: %v", err)
+		}
+		syms = append(syms, found...)
 	}
 	if len(syms) == 0 {
 		return textResult("No symbols found."), nil, nil

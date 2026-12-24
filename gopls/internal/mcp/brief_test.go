@@ -20,6 +20,20 @@ func testLocation(line uint32, elem ...string) protocol.Location {
 	return protocol.Location{URI: protocol.URIFromPath(filepath.Join(elem...)), Range: protocol.Range{Start: at, End: at}}
 }
 
+func TestAlternatives(t *testing.T) {
+	for query, want := range map[string][]string{
+		"Open":               {"Open"},
+		"Open file":          {"Open file"},
+		"Open|Close|Open":    {"Open", "Close"},
+		`Open\| T.Close \||`: {"Open", "T.Close"},
+		"|":                  {"|"},
+	} {
+		if got := alternatives(query); !slices.Equal(got, want) {
+			t.Errorf("%q: got %q, want %q", query, got, want)
+		}
+	}
+}
+
 func TestBriefSymbols(t *testing.T) {
 	root, outside := filepath.Join(t.TempDir(), "root"), filepath.Join(t.TempDir(), "outside")
 	symbols := []protocol.SymbolInformation{
@@ -27,12 +41,12 @@ func TestBriefSymbols(t *testing.T) {
 		{Name: "NewScore", Kind: protocol.Function, Location: testLocation(2, root, "score.go")},
 		{Name: "dep.NewStore.Renew", Kind: protocol.Field, Location: testLocation(8, outside, "dep.go")},
 	}
-	header := "Symbols that contain the query, the best first. Paths are relative to " + filepath.ToSlash(root) + "\n"
+	header := "Symbols that contain the query, the best first. Header.\n"
 	want := header + "\tlib.NewStore (function) lib/store.go:22\n" +
 		"\tdep.NewStore.Renew (field) " + filepath.ToSlash(filepath.Join(outside, "dep.go")) + ":9\n" +
 		"Left out: 1 that match only roughly.\n"
 	for _, query := range []string{"newstore", "'NewStore", "store new"} {
-		if got := briefSymbols(root, query, symbols); got != want {
+		if got := briefSymbols(root, query, " Header.", symbols, briefMaxSymbols); got != want {
 			t.Errorf("%q:\ngot  %s\nwant %s", query, got, want)
 		}
 	}
@@ -41,7 +55,7 @@ func TestBriefSymbols(t *testing.T) {
 		symbols     []protocol.SymbolInformation
 		shown, left int
 	}{{symbols, 2, 1}, {symbols[2:], 1, 0}, {slices.Repeat(symbols[:1], briefMaxRough+3), briefMaxRough, 3}} {
-		got := briefSymbols(root, "nwstr", test.symbols)
+		got := briefSymbols(root, "nwstr", "", test.symbols, briefMaxSymbols)
 		left := strings.Contains(got, fmt.Sprintf("\nLeft out: %d that match only roughly.\n", test.left))
 		if !strings.HasPrefix(got, "No symbol contains the query. ") || strings.Count(got, "\n\t") != test.shown || left != (test.left > 0) {
 			t.Errorf("rough matches, want %d and %d left out: %s", test.shown, test.left, got)
@@ -52,7 +66,7 @@ func TestBriefSymbols(t *testing.T) {
 	for i := range briefMaxSymbols + 5 {
 		many = append(many, protocol.SymbolInformation{Name: fmt.Sprintf("Item%d", i), Kind: protocol.Class, Location: testLocation(0, root, "a.go")})
 	}
-	got := briefSymbols(root, "item", many)
+	got := briefSymbols(root, "item", "", many, briefMaxSymbols)
 	if strings.Count(got, "(type) a.go:1\n") != briefMaxSymbols || !strings.Contains(got, "\nLeft out: 5 more. ") {
 		t.Errorf("many matches: %s", got)
 	}
