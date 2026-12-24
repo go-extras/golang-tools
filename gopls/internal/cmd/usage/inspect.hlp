@@ -1,11 +1,12 @@
 display the target's definition location, hover docs, and signature
 
 Usage:
-  gopls [flags] inspect [inspect-flags] <target>
+  gopls [flags] inspect [inspect-flags] [<target>]
 
 Example:
 	$ gopls inspect -pkg go/ast Decl
 	$ gopls inspect golang.org/x/tools/go/ast/inspector.Cursor
+	$ gopls inspect -pos helper/helper.go:8:6
 
 inspect-flags:
   -full
@@ -17,6 +18,6 @@ inspect-flags:
   -pkg=string
     	scopes the query to a specific package, resolving ambiguities in versioned package paths (for example, gopkg.in/yaml.v3) or vanity domains.
   -pos=location
-    	targets a file span. Run 'gopls help location' for accepted location syntax.
+    	targets a file span; if no target query is provided, this must be a single position. Run 'gopls help location' for accepted location syntax.
   -src
     	prints the source code of the definition (declaration and body)
