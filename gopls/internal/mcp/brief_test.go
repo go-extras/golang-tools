@@ -109,6 +109,28 @@ func TestFormatBriefReferences(t *testing.T) {
 	}
 }
 
+func TestFormatManyReferences(t *testing.T) {
+	root := t.TempDir()
+	refs := make(map[protocol.DocumentURI][]briefReference)
+	var files []protocol.DocumentURI
+	for i, count := range []int{briefMaxReferences, briefMaxNumbers - 1, 2, 1} {
+		file := protocol.URIFromPath(filepath.Join(root, fmt.Sprintf("f%d.go", i)))
+		files = append(files, file)
+		for line := range count {
+			refs[file] = append(refs[file], briefReference{line: uint32(line), text: "F()"})
+		}
+	}
+	got := formatBriefReferences(root, files, refs)
+	for _, want := range []string{
+		"The files at the end have only the number of their references.\n",
+		fmt.Sprintf(", %d\nf2.go: 2 references\nf3.go: 1 references\n", briefMaxNumbers-1),
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the answer lacks %q, it ends with %q", want, got[len(got)-120:])
+		}
+	}
+}
+
 func TestBriefLine(t *testing.T) {
 	long := strings.Repeat("ж", briefMaxLine)
 	content := "one\n\t two \r\n" + long
