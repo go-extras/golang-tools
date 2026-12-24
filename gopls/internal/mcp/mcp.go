@@ -317,6 +317,7 @@ func NewServer(session *cache.Session, lspServer protocol.Server, rootsHandler f
 		"go_diagnostics",
 		"go_rename_symbol",
 		"go_symbol_references",
+		"go_symbol_source",
 		"go_call_hierarchy",
 		"go_search",
 		"go_file_context",
@@ -454,7 +455,8 @@ go_rename_symbol returns the edits necessary to rename the symbol "Foo" (located
 
 Search for symbols using case-insensitive fuzzy search, which may match all or
 part of the fully qualified symbol name. For example, the query 'foo' matches
-Go symbols 'Foo', 'fooBar', 'futils.Oboe', 'github.com/foo/bar.Baz'.
+Go symbols 'Foo', 'fooBar', 'futils.Oboe', 'github.com/foo/bar.Baz'. The query
+'foo|bar' searches both names.
 
 Results are limited to 100 symbols.
 `,
@@ -477,6 +479,22 @@ also finds symbols of other modules.
 `,
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.symbolReferencesHandler)
+	case "go_symbol_source":
+		mcp.AddTool(mcpServer, &mcp.Tool{
+			Name: "go_symbol_source",
+			Description: `Shows the source code of functions, methods, types, constants and variables by name.
+
+Use it instead of a text search and reading a part of the file. For example,
+{"symbols": ["lib.New", "T.Method"]} returns both declarations with their comments
+and the lines that they have in their files. A field shows its struct. For a type,
+the answer also lists its methods and their lines.
+
+Symbols of imported packages work, too, such as "http.Client.Do". If several symbols
+have a name, qualify it with a package path, as in "example.com/lib.T.Method".
+With a file, the symbols mean what they mean there.
+`,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, h.symbolSourceHandler)
 	case "go_workspace":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_workspace",

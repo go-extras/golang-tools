@@ -76,30 +76,44 @@ func throughInterfaces(ctx context.Context, snapshot *cache.Snapshot, loc protoc
 	return ""
 }
 
-// findSymbol returns the declaration of a symbol, and the snapshot that has
-// it. The file can be empty. The symbol can also belong to a package that the
-// file does not import.
+// findSymbol is like findSymbols for a symbol that must have one meaning.
 func (h *handler) findSymbol(ctx context.Context, path, symbol string) (_ *cache.Snapshot, release func(), loc protocol.Location, others []named, err error) {
+	snapshot, release, found, others, err := h.findSymbols(ctx, path, symbol)
+	if err != nil {
+		return nil, nil, loc, nil, err
+	}
+	if len(found) > 1 {
+		defer release()
+		return nil, nil, loc, nil, ambiguousError(snapshot.Folder().Path(), symbol, found)
+	}
+	return snapshot, release, found[0].loc, others, nil
+}
+
+// findSymbols returns the declarations that a symbol can mean, at least one,
+// and the snapshot that has them. The path of a file can be empty. The symbol
+// can also belong to a package that the file does not import.
+func (h *handler) findSymbols(ctx context.Context, path, symbol string) (_ *cache.Snapshot, release func(), found, others []named, err error) {
 	symbol = plainReceiver(strings.TrimSpace(symbol))
 	if path != "" {
 		fh, snapshot, release, err := h.fileOf(ctx, path)
 		if err != nil {
-			return nil, nil, loc, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if snapshot.FileKind(fh) != file.Go {
 			release()
-			return nil, nil, loc, nil, fmt.Errorf("can't provide references for non-Go files")
+			return nil, nil, nil, nil, fmt.Errorf("can't look up symbols in non-Go files")
 		}
 		loc, err := symbolInFile(ctx, snapshot, fh.URI(), symbol)
-		if err != nil {
-			// The first error says more about the file.
-			var byName error
-			if loc, others, byName = symbolByName(ctx, snapshot, symbol); byName != nil {
-				release()
-				return nil, nil, loc, nil, err
-			}
+		if err == nil {
+			return snapshot, release, []named{{name: symbol, loc: loc}}, nil, nil
 		}
-		return snapshot, release, loc, others, nil
+		// The first error says more about the file.
+		found, others, byName := symbolsByName(ctx, snapshot, symbol)
+		if byName != nil || len(found) > 1 {
+			release()
+			return nil, nil, nil, nil, err
+		}
+		return snapshot, release, found, others, nil
 	}
 
 	err = fmt.Errorf("no active builds")
@@ -108,9 +122,9 @@ func (h *handler) findSymbol(ctx context.Context, path, symbol string) (_ *cache
 		if viewErr != nil {
 			continue // snapshot is shutting down
 		}
-		loc, others, viewErr := symbolByName(ctx, snapshot, symbol)
+		found, others, viewErr := symbolsByName(ctx, snapshot, symbol)
 		if viewErr == nil {
-			return snapshot, release, loc, others, nil
+			return snapshot, release, found, others, nil
 		}
 		release()
 		err = viewErr
@@ -118,7 +132,7 @@ func (h *handler) findSymbol(ctx context.Context, path, symbol string) (_ *cache
 			break
 		}
 	}
-	return nil, nil, loc, nil, err
+	return nil, nil, nil, nil, err
 }
 
 // symbolLocation returns the protocol.Location of the given symbol within the file uri, or an error if it cannot be located.

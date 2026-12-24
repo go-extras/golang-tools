@@ -35,6 +35,7 @@ const (
 	briefSearchLimit   = 100 // of the search itself
 	briefMaxSymbols    = 40
 	briefMaxRough      = 10  // symbols that do not contain the query
+	briefMaxQueries    = 10  // in one call
 	briefMaxReferences = 100 // with the text of the line
 	briefMaxNumbers    = 500 // more references with their line numbers
 	briefMaxLine       = 120 // bytes
@@ -95,31 +96,77 @@ func (h *handler) briefSearch(ctx context.Context, params searchParams) (*mcp.Ca
 	if len(snapshots) == 0 {
 		return nil, nil, fmt.Errorf("no active builds")
 	}
-	opts.SkipTests = !params.IncludeTests && !strings.Contains(strings.ToLower(params.Query), "test")
-	symbols, err := golang.WorkspaceSymbols(ctx, snapshots, params.Query, opts)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to execute symbol query: %v", err)
+	root := snapshots[0].Folder().Path()
+	paths := " Paths are relative to " + filepath.ToSlash(root)
+	var b strings.Builder
+	skipped := false
+	queries := alternatives(params.Query)
+	var tooMany []string
+	if len(queries) > briefMaxQueries {
+		queries, tooMany = queries[:briefMaxQueries], queries[briefMaxQueries:]
 	}
-	if opts.SkipTests && len(containing(params.Query, symbols)) == 0 {
-		opts.SkipTests = false
-		all, err := golang.WorkspaceSymbols(ctx, snapshots, params.Query, opts)
+	for _, query := range queries {
+		limit := briefMaxSymbols
+		if len(queries) > 1 {
+			limit = max(5, briefMaxSymbols/len(queries))
+			fmt.Fprintf(&b, "%s: ", query)
+		}
+		symbols, noTests, err := briefMatches(ctx, snapshots, query, params.IncludeTests, opts)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to execute symbol query: %v", err)
 		}
-		if len(symbols) == 0 || len(containing(params.Query, all)) != 0 {
-			symbols = all
-		} else {
-			opts.SkipTests = true
+		if len(symbols) == 0 {
+			b.WriteString("No symbols found.")
+			if len(queries) > 1 {
+				b.WriteString("\n")
+			}
+			continue
+		}
+		skipped = skipped || noTests
+		b.WriteString(briefSymbols(root, query, paths, symbols, limit))
+		paths = "" // once is enough
+	}
+	if len(tooMany) > 0 {
+		fmt.Fprintf(&b, "Not searched, because one call takes %d names: %s\n", briefMaxQueries, strings.Join(tooMany, ", "))
+	}
+	if skipped {
+		b.WriteString("Left out: _test.go files. Set include_tests to search them.\n")
+	}
+	return textResult(b.String()), nil, nil
+}
+
+// alternatives splits a query such as "Open|Close". Agents know this form from
+// a text search.
+func alternatives(query string) []string {
+	var parts []string
+	for part := range strings.SplitSeq(strings.ReplaceAll(query, `\|`, "|"), "|") {
+		if part = strings.TrimSpace(part); part != "" && !slices.Contains(parts, part) {
+			parts = append(parts, part)
 		}
 	}
-	if len(symbols) == 0 {
-		return textResult("No symbols found."), nil, nil
+	if len(parts) == 0 {
+		return []string{query}
 	}
-	text := briefSymbols(snapshots[0].Folder().Path(), params.Query, symbols)
-	if opts.SkipTests {
-		text += "Left out: _test.go files. Set include_tests to search them.\n"
+	return parts
+}
+
+// briefMatches searches without the test files if that finds something. It
+// reports whether it left them out.
+func briefMatches(ctx context.Context, snapshots []*cache.Snapshot, query string, tests bool, opts golang.WorkspaceSymbolsOptions) ([]protocol.SymbolInformation, bool, error) {
+	opts.SkipTests = !tests && !strings.Contains(strings.ToLower(query), "test")
+	symbols, err := golang.WorkspaceSymbols(ctx, snapshots, query, opts)
+	if err != nil || !opts.SkipTests || len(containing(query, symbols)) != 0 {
+		return symbols, opts.SkipTests, err
 	}
-	return textResult(text), nil, nil
+	opts.SkipTests = false
+	all, err := golang.WorkspaceSymbols(ctx, snapshots, query, opts)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(symbols) == 0 || len(containing(query, all)) != 0 {
+		return all, false, nil
+	}
+	return symbols, true, nil
 }
 
 // containing returns the symbols that contain each word of a query. The others
@@ -139,8 +186,9 @@ func containing(query string, symbols []protocol.SymbolInformation) []protocol.S
 
 // briefSymbols lists the result of a search. Rough matches are left out if
 // there are better ones. Without better ones, a few of them can still show a
-// misspelled name, first of all one in the project itself.
-func briefSymbols(root, query string, symbols []protocol.SymbolInformation) string {
+// misspelled name, first of all one in the project itself. The header goes at
+// the end of the first line.
+func briefSymbols(root, query, header string, symbols []protocol.SymbolInformation, limit int) string {
 	good := containing(query, symbols)
 
 	var b strings.Builder
@@ -152,14 +200,14 @@ func briefSymbols(root, query string, symbols []protocol.SymbolInformation) stri
 		if len(good) == 0 {
 			good = symbols
 		}
-		good = good[:min(len(good), briefMaxRough)]
+		good = good[:min(len(good), briefMaxRough, limit/2)]
 		b.WriteString("No symbol contains the query. These match it roughly, the best first.")
 	} else {
 		b.WriteString("Symbols that contain the query, the best first.")
 	}
 	rough := len(symbols) - len(good)
-	fmt.Fprintf(&b, " Paths are relative to %s\n", filepath.ToSlash(root))
-	shown := good[:min(len(good), briefMaxSymbols)]
+	b.WriteString(header + "\n")
+	shown := good[:min(len(good), limit)]
 	for _, symbol := range shown {
 		fmt.Fprintf(&b, "\t%s (%s) %s:%d\n", symbol.Name, strings.ToLower(kindName(symbol.Kind)), shortPath(root, symbol.Location.URI), symbol.Location.Range.Start.Line+1)
 	}

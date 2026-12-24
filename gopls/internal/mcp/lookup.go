@@ -278,30 +278,28 @@ func symbolInFile(ctx context.Context, snapshot *cache.Snapshot, uri protocol.Do
 	return protocol.Location{}, err
 }
 
-// symbolByName finds the only declaration that a symbol can mean, in the
-// workspace or in a package that it imports. A package-level declaration goes before fields and methods with the
-// same name, which it returns as others.
-func symbolByName(ctx context.Context, snapshot *cache.Snapshot, symbol string) (loc protocol.Location, others []named, err error) {
+// symbolsByName finds the declarations that a symbol can mean, in the
+// workspace or in a package that it imports. A package-level declaration goes
+// before fields and methods with the same name, which it returns as others.
+func symbolsByName(ctx context.Context, snapshot *cache.Snapshot, symbol string) (found, others []named, err error) {
 	packages, err := workspacePackages(ctx, snapshot)
 	if err != nil {
-		return protocol.Location{}, nil, err
+		return nil, nil, err
 	}
 	index, err := newNameIndex(ctx, snapshot, packages)
 	if err != nil {
-		return protocol.Location{}, nil, err
+		return nil, nil, err
 	}
-	found, err := index.qualified(ctx, symbol)
-	if err != nil {
-		return protocol.Location{}, nil, err
+	if found, err = index.qualified(ctx, symbol); err != nil {
+		return nil, nil, err
 	}
 	if len(found) == 0 {
 		if found, err = index.unqualified(ctx, symbol); err != nil {
-			return protocol.Location{}, nil, err
+			return nil, nil, err
 		}
 		exact := func(n named) bool { return n.name == symbol }
 		if i := slices.IndexFunc(found, exact); i >= 0 && !slices.ContainsFunc(found[i+1:], exact) {
-			only := found[i]
-			return only.loc, slices.Delete(found, i, i+1), nil
+			return []named{found[i]}, slices.Delete(slices.Clone(found), i, i+1), nil
 		}
 	}
 	for _, find := range []func(context.Context, string) ([]named, error){index.imported, index.aliased} {
@@ -309,16 +307,17 @@ func symbolByName(ctx context.Context, snapshot *cache.Snapshot, symbol string) 
 			break
 		}
 		if found, err = find(ctx, symbol); err != nil {
-			return protocol.Location{}, nil, err
+			return nil, nil, err
 		}
 	}
-	switch len(found) {
-	case 0:
-		return protocol.Location{}, nil, &noSymbolError{symbol}
-	case 1:
-		return found[0].loc, nil, nil
+	if len(found) == 0 {
+		return nil, nil, &noSymbolError{symbol}
 	}
-	return protocol.Location{}, nil, fmt.Errorf("%s is ambiguous. Qualify it with the package path and the type, or set file:%s", symbol, listNamed(snapshot.Folder().Path(), found))
+	return found, nil, nil
+}
+
+func ambiguousError(root, symbol string, found []named) error {
+	return fmt.Errorf("%s is ambiguous. Qualify it with the package path and the type, or set file:%s", symbol, listNamed(root, found))
 }
 
 // A noSymbolError says that no package of the workspace declares a symbol.

@@ -20,14 +20,18 @@ The goal of the read workflow is to understand the codebase.
 
 2. **Find relevant symbols**: If you're looking for a specific type, function, or variable, use `go_search`. This is a fuzzy search that will help you locate symbols even if you don't know the exact name or location.
    EXAMPLE: search for the 'Server' type: `go_search({"query":"server"})`
+   EXAMPLE: search for several names at once: `go_search({"query":"Server|Handler"})`
 
-3. **Understand a file and its intra-package dependencies**: When you have a file path and want to understand its contents and how it connects to other files *in the same package*, use `go_file_context`. This tool will show you a summary of the declarations from other files in the same package that are used by the current file. `go_file_context` MUST be used immediately after reading any Go file for the first time, and MAY be re-used if dependencies have changed.
+3. **Read declarations**: If you know the names of functions, methods or types, use `go_symbol_source` to read their source code, instead of searching the text and reading a part of a file. It takes several names at once.
+   EXAMPLE: `go_symbol_source({"symbols":["storage.Engine","Engine.Process"]})`
+
+4. **Understand a file and its intra-package dependencies**: When you have a file path and want to understand its contents and how it connects to other files *in the same package*, use `go_file_context`. This tool will show you a summary of the declarations from other files in the same package that are used by the current file. `go_file_context` MUST be used immediately after reading any Go file for the first time, and MAY be re-used if dependencies have changed.
    EXAMPLE: to understand `server.go`'s dependencies on other files in its package: `go_file_context({"file":"/path/to/server.go"})`
 
-4. **Understand a package's public API**: When you need to understand what a package provides to external code (i.e., its public API), use `go_package_api`. This is especially useful for understanding third-party dependencies or other packages in the same monorepo.
+5. **Understand a package's public API**: When you need to understand what a package provides to external code (i.e., its public API), use `go_package_api`. This is especially useful for understanding third-party dependencies or other packages in the same monorepo.
    EXAMPLE: to see the API of the `storage` package: `go_package_api({"packagePaths":["example.com/internal/storage"]})`
 
-5. **Follow calls**: To learn how the program reaches a function, or what a function calls, use `go_call_hierarchy` instead of reading files one by one. It takes names, not positions, and finds the path between two functions in one request.
+6. **Follow calls**: To learn how the program reaches a function, or what a function calls, use `go_call_hierarchy` instead of reading files one by one. It takes names, not positions, and finds the path between two functions in one request.
    EXAMPLE: to find the path from `main` to a method: `go_call_hierarchy({"from":"main.main","symbol":"storage.Engine.Process"})`
    EXAMPLE: to see the callers of a method: `go_call_hierarchy({"symbol":"storage.Engine.Process"})`
 

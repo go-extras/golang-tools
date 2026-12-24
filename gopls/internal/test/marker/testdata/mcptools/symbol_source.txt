@@ -1,0 +1,218 @@
+This test exercises the "go_symbol_source" MCP tool.
+
+-- flags --
+-mcp
+-ignore_extra_diags
+
+-- go.work --
+go 1.23
+
+use (
+	.
+	./ext
+)
+
+-- go.mod --
+module example.com
+
+go 1.23
+
+//@mcptool("go_symbol_source", `{"symbols":["a.New"]}`, output=new)
+//@mcptool("go_symbol_source", `{"symbols":["(*T).Close"]}`, output=close)
+//@mcptool("go_symbol_source", `{"symbols":["example.com/a.T"]}`, output=typ)
+//@mcptool("go_symbol_source", `{"symbols":["T.name", "a.T", "a.New", "a.New"]}`, output=several)
+//@mcptool("go_symbol_source", `{"symbols":["Closer.Close"]}`, output=iface)
+//@mcptool("go_symbol_source", `{"symbols":["two"]}`, output=group)
+//@mcptool("go_symbol_source", `{"symbols":["Same"]}`, output=same)
+//@mcptool("go_symbol_source", `{"symbols":["Many"]}`, output=many)
+//@mcptool("go_symbol_source", `{"symbols":["nowhere", "ext.Far"]}`, output=far)
+//@mcptool("go_symbol_source", `{"symbols":["nowhere", "Many"]}`, output=nothing)
+//@mcptool("go_symbol_source", `{"file":"$WORKDIR/c/c.go","symbols":["Same", "near.Far"]}`, output=file)
+//@mcptool("go_symbol_source", `{"symbols":[]}`, output=empty)
+
+-- a/a.go --
+package a
+
+// New returns a T.
+// It never fails.
+func New() *T { return &T{} }
+
+type (
+	// T is in a group.
+	T struct {
+		name string
+	}
+
+	Closer interface {
+		Close() error
+	}
+)
+
+// Close has a comment.
+func (t *T) Close() error {
+	return nil
+}
+
+-- a/more.go --
+package a
+
+func (T) Many() {}
+
+func (t T) String() string { return t.name }
+
+-- b/b.go --
+package b
+
+const (
+	one = iota + 1
+	two // is 2
+)
+
+func Same() {}
+
+type A struct{ Many int }
+
+type B struct{ Many int }
+
+-- c/c.go --
+package c
+
+import near "example.org/ext"
+
+func Same() { near.Far() }
+
+type C struct{ Many int }
+
+-- ext/go.mod --
+module example.org/ext
+
+go 1.23
+
+-- ext/ext.go --
+package ext
+
+func Far() {}
+
+-- @new --
+Paths are relative to $WORKDIR
+
+a/a.go:3-5
+```go
+// New returns a T.
+// It never fails.
+func New() *T { return &T{} }
+```
+
+-- @close --
+Paths are relative to $WORKDIR
+
+a/a.go:18-21
+```go
+// Close has a comment.
+func (t *T) Close() error {
+	return nil
+}
+```
+
+-- @typ --
+Paths are relative to $WORKDIR
+
+a/a.go:8-11
+```go
+	// T is in a group.
+	T struct {
+		name string
+	}
+```
+Methods in a.go: Close:19
+Methods in more.go: Many:3, String:5
+
+-- @several --
+Paths are relative to $WORKDIR
+
+a/a.go:8-11
+```go
+	// T is in a group.
+	T struct {
+		name string
+	}
+```
+
+a/a.go:3-5
+```go
+// New returns a T.
+// It never fails.
+func New() *T { return &T{} }
+```
+
+-- @iface --
+Paths are relative to $WORKDIR
+
+a/a.go:13-15
+```go
+	Closer interface {
+		Close() error
+	}
+```
+
+-- @group --
+Paths are relative to $WORKDIR
+
+b/b.go:3-6
+```go
+const (
+	one = iota + 1
+	two // is 2
+)
+```
+
+-- @same --
+Paths are relative to $WORKDIR
+
+b/b.go:8
+```go
+func Same() {}
+```
+
+c/c.go:5
+```go
+func Same() { near.Far() }
+```
+
+-- @many --
+Many is ambiguous. Qualify it with the package path and the type, or set file:
+- a.T.Many a/more.go:3
+- b.A.Many b/b.go:10
+- b.B.Many b/b.go:12
+- c.C.Many c/c.go:7
+-- @far --
+Paths are relative to $WORKDIR
+
+ext/ext.go:3
+```go
+func Far() {}
+```
+
+Not shown: no symbol nowhere in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+-- @nothing --
+no symbol nowhere in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+Many is ambiguous. Qualify it with the package path and the type, or set file:
+- a.T.Many a/more.go:3
+- b.A.Many b/b.go:10
+- b.B.Many b/b.go:12
+- c.C.Many c/c.go:7
+-- @file --
+Paths are relative to $WORKDIR
+
+c/c.go:5
+```go
+func Same() { near.Far() }
+```
+
+ext/ext.go:3
+```go
+func Far() {}
+```
+
+-- @empty --
+no symbols. Name at least one, as in {"symbols": ["T.Method"]}
