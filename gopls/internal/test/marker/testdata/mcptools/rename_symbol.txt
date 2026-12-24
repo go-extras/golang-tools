@@ -9,6 +9,8 @@ module example.com
 
 //@mcptool("go_rename_symbol", `{"file":"$WORKDIR/a/a.go","symbol":"Foo", "new_name": "Bar"}`, output=aFoo)
 //@mcptool("go_rename_symbol", `{"file":"$WORKDIR/a/a.go","symbol":"NonExistent", "new_name": "Bar"}`, output=aErr)
+//@mcptool("go_rename_symbol", `{"file":"$WORKDIR/b/b.go","symbol":"a.Foo", "new_name": "Bar"}`, output=imported)
+//@mcptool("go_rename_symbol", `{"file":"$WORKDIR/b/other.go","symbol":"callImported", "new_name": "call"}`, output=samePackage)
 
 -- a/a.go --
 package a
@@ -18,6 +20,20 @@ func Foo() {}
 func callFoo() {
     Foo()
 }
+
+-- b/b.go --
+package b
+
+import "example.com/a"
+
+func callImported() { a.Foo() }
+
+-- b/other.go --
+package b
+
+// The next declaration has the position of callImported.
+
+func unrelated() {}
 
 -- @aFoo --
 The following changes are necessary to rename the symbol:
@@ -33,6 +49,56 @@ The following changes are necessary to rename the symbol:
 -    Foo()
 +    Bar()
  }
+ 
+
+--- $WORKDIR/b/b.go
++++ $WORKDIR/b/b.go
+@@ -2,5 +2,5 @@
+ 
+ import "example.com/a"
+ 
+-func callImported() { a.Foo() }
++func callImported() { a.Bar() }
+ 
+
+
+-- @imported --
+The following changes are necessary to rename the symbol:
+--- $WORKDIR/a/a.go
++++ $WORKDIR/a/a.go
+@@ -1,8 +1,8 @@
+ package a
+ 
+-func Foo() {}
++func Bar() {}
+ 
+ func callFoo() {
+-    Foo()
++    Bar()
+ }
+ 
+
+--- $WORKDIR/b/b.go
++++ $WORKDIR/b/b.go
+@@ -2,5 +2,5 @@
+ 
+ import "example.com/a"
+ 
+-func callImported() { a.Foo() }
++func callImported() { a.Bar() }
+ 
+
+
+-- @samePackage --
+The following changes are necessary to rename the symbol:
+--- $WORKDIR/b/b.go
++++ $WORKDIR/b/b.go
+@@ -2,5 +2,5 @@
+ 
+ import "example.com/a"
+ 
+-func callImported() { a.Foo() }
++func call() { a.Foo() }
  
 
 
