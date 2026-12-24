@@ -50,7 +50,7 @@ func (h *handler) symbolSourceHandler(ctx context.Context, req *mcp.CallToolRequ
 	if len(params.Symbols) > sourceMaxSymbols {
 		return nil, nil, fmt.Errorf("too many symbols: %d. One call shows up to %d", len(params.Symbols), sourceMaxSymbols)
 	}
-	out := sourceText{shown: make(map[protocol.Location]bool)}
+	out := sourceText{shown: make(map[protocol.Location]bool), listed: make(map[protocol.Location]bool)}
 	var failed []error
 	for _, symbol := range params.Symbols {
 		if err := h.writeSource(ctx, &out, params.File, symbol); err != nil {
@@ -71,9 +71,10 @@ func (h *handler) symbolSourceHandler(ctx context.Context, req *mcp.CallToolRequ
 
 // A sourceText is an answer with the source code of declarations.
 type sourceText struct {
-	text  strings.Builder
-	root  string
-	shown map[protocol.Location]bool // the ranges of declarations
+	text   strings.Builder
+	root   string
+	shown  map[protocol.Location]bool // the ranges of declarations
+	listed map[protocol.Location]bool // those of types whose methods are listed too
 }
 
 func (h *handler) writeSource(ctx context.Context, out *sourceText, path, symbol string) error {
@@ -129,16 +130,25 @@ func (out *sourceText) write(ctx context.Context, snapshot *cache.Snapshot, loc 
 	}
 	rng.Start.Character, rng.End.Character = 0, 0 // whole lines
 	whole := protocol.Location{URI: loc.URI, Range: rng}
-	if out.shown[whole] {
-		return nil
-	}
-	out.shown[whole] = true
-
 	first, last := int(rng.Start.Line), int(rng.End.Line)
 	place := fmt.Sprintf("%s:%d", shortPath(out.root, loc.URI), first+1)
 	if last > first {
 		place += fmt.Sprintf("-%d", last+1)
 	}
+	methods := ""
+	if spec, ok := cur.Parent().Node().(*ast.TypeSpec); ok && cur.ParentEdgeKind() == edge.TypeSpec_Name && !out.listed[whole] {
+		out.listed[whole] = true
+		methods = methodPositions(ctx, snapshot, spec.Name.Name, whole)
+	}
+	if out.shown[whole] {
+		// The code was shown for a field of the type.
+		if methods != "" {
+			fmt.Fprintf(&out.text, "%s\n%s\n", place, methods)
+		}
+		return nil
+	}
+	out.shown[whole] = true
+
 	lines := bytes.SplitAfter(pgf.Src, []byte("\n"))
 	lines = lines[first:min(last+1, len(lines))]
 	cut := 0
@@ -159,10 +169,7 @@ func (out *sourceText) write(ctx context.Context, snapshot *cache.Snapshot, loc 
 	if cut != 0 {
 		fmt.Fprintf(&out.text, "Cut. The rest is in the lines %d-%d of the file.\n", cut, last+1)
 	}
-	if spec, ok := cur.Parent().Node().(*ast.TypeSpec); ok && cur.ParentEdgeKind() == edge.TypeSpec_Name {
-		out.text.WriteString(methodPositions(ctx, snapshot, spec.Name.Name, whole))
-	}
-	out.text.WriteString("\n")
+	out.text.WriteString(methods + "\n")
 	return nil
 }
 
