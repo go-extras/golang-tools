@@ -5,9 +5,11 @@
 package mcp
 
 import (
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/cache/symbols"
 	"golang.org/x/tools/gopls/internal/protocol"
 )
 
@@ -37,5 +39,80 @@ func TestDistinct(t *testing.T) {
 	got := distinct([]named{at("a.go", 1), at("a.go", 2), at("a.go", 1), at("b.go", 1)})
 	if len(got) != 3 || got[0] != at("a.go", 1) || got[1] != at("a.go", 2) || got[2] != at("b.go", 1) {
 		t.Errorf("got %v", got)
+	}
+}
+
+func TestSimilar(t *testing.T) {
+	declare := func(names ...string) []symbols.Symbol {
+		var list []symbols.Symbol
+		for i, name := range names {
+			list = append(list, symbols.Symbol{Name: name, Range: protocol.Range{Start: protocol.Position{Line: uint32(i)}}})
+		}
+		return list
+	}
+	index := &nameIndex{
+		packages: []*metadata.Package{{Name: "store", PkgPath: "example.com/store"}, {Name: "store", PkgPath: "example.com/store", ForTest: "example.com/store"}, {Name: "app", PkgPath: "example.com/app"}},
+		symbols: []*symbols.Package{
+			{Files: []protocol.DocumentURI{"file:///m/store/store.go"}, Symbols: [][]symbols.Symbol{declare("DB", "DB.lockRow", "DB.unlock", "Lock", "Mem.lockRow")}},
+			{Files: []protocol.DocumentURI{"file:///m/store/store.go", "file:///m/store/store_test.go"}, Symbols: [][]symbols.Symbol{declare("DB", "DB.lockRow", "DB.unlock", "Lock", "Mem.lockRow"), declare("TestLock", "TestLinkOfFile")}},
+			{Files: []protocol.DocumentURI{"file:///m/app/app.go"}, Symbols: [][]symbols.Symbol{declare("lockAll", "Row.Lock", "FileLink")}},
+		},
+	}
+	for symbol, want := range map[string]string{
+		"lock":                      "Lock Row.Lock DB.unlock DB.lockRow Mem.lockRow lockAll TestLock",
+		"app.Lock":                  "Row.Lock Lock lockAll DB.unlock DB.lockRow Mem.lockRow TestLock", // of the package first
+		"Mem.LockRow":               "Mem.lockRow DB.lockRow",                                          // of the type first
+		"example.com/app.lockAll.x": "",
+		"LinkFile":                  "FileLink", // the same words
+		"LockTable":                 "",
+		"DB":                        "", // a part of too many names
+	} {
+		var got []string
+		for _, n := range index.similar(symbol) {
+			got = append(got, n.name)
+		}
+		if got := strings.Join(got, " "); got != want {
+			t.Errorf("%s: got %q, want %q", symbol, got, want)
+		}
+	}
+}
+
+func TestNameWords(t *testing.T) {
+	for name, want := range map[string]string{
+		"":                "",
+		"lock":            "lock",
+		"LinkFile":        "link file",
+		"parseHTTPHeader": "parse http header",
+		"serveHTTP":       "serve http",
+		"APIToken":        "api token",
+		"Test_newDB":      "test new db",
+		"sha256Sum":       "sha256 sum",
+		"ÜberSicht":       "über sicht",
+	} {
+		if got := strings.Join(nameWords(name), " "); got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestNoSymbolError(t *testing.T) {
+	const start = "no symbol lock in the workspace or in a package that it imports. "
+	near := func(n int) *noSymbolError {
+		e := &noSymbolError{symbol: "lock", root: "/m"}
+		for range n {
+			e.similar = append(e.similar, named{pkg: &metadata.Package{Name: "app"}, name: "Lock", loc: protocol.Location{URI: "file:///m/app.go"}})
+		}
+		return e
+	}
+	five := "Similar names:" + strings.Repeat("\n- app.Lock app.go:1", 5)
+	for n, want := range map[int]string{
+		0: "Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names",
+		1: "Similar names:\n- app.Lock app.go:1",
+		5: five,
+		7: five + "\n- 2 more, which go_search finds",
+	} {
+		if got := near(n).Error(); got != start+want {
+			t.Errorf("%d names: got %q, want %q", n, got, start+want)
+		}
 	}
 }
