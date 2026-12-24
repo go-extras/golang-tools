@@ -50,6 +50,7 @@ replace example.org/ext v0.0.0 => ./ext
 //@mcptool("go_symbol_references", `{"symbol":"Foo|Foo"}`, output=aFooBrief, brief=true)
 //@mcptool("go_symbol_references", `{"symbol":"a.Missing|Same"}`, output=noneOfSeveral)
 //@mcptool("go_symbol_references", `{"symbol":"Foo|n1|n2|n3|n4|n5|n6|n7|n8|n9|Mixed|job.Run"}`, output=tooMany, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"n1|n2|n3|n4|n5|n6|n7|n8|n9|n10|Foo"}`, output=noneOfTooMany, brief=true)
 
 -- a/a.go --
 package a
@@ -238,3 +239,15 @@ n7: no symbol n7 in the workspace or in a package that it imports. Write it as p
 n8: no symbol n8 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
 n9: no symbol n9 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
 Not looked up, because one call takes 10 symbols: Mixed, job.Run
+-- @noneOfTooMany --
+n1: no symbol n1 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n2: no symbol n2 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n3: no symbol n3 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n4: no symbol n4 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n5: no symbol n5 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n6: no symbol n6 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n7: no symbol n7 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n8: no symbol n8 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n9: no symbol n9 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+n10: no symbol n10 in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+Not looked up, because one call takes 10 symbols: Foo
