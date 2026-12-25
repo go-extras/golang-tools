@@ -1341,6 +1341,33 @@ func allFilesExcluded(files []string, filterFunc func(protocol.DocumentURI) bool
 	return true
 }
 
+// includesDir reports whether the initial load of the view would include a
+// package in dir, judging only by the name of the directory: whether dir is
+// in a workspace module and the pattern "./..." matches it there.
+//
+// It returns true for a directory of a nested module. The go command reports
+// that error for the package alone.
+func (v *View) includesDir(dir string) bool {
+	if v.folder.Env.EffectiveGOPACKAGESDRIVER != "" {
+		return false // the driver may not support directories as patterns
+	}
+	for mod := range v.workspaceModFiles {
+		rel, err := filepath.Rel(mod.DirPath(), dir)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		if rel == "." {
+			return true
+		}
+		if !slices.ContainsFunc(strings.Split(filepath.ToSlash(rel), "/"), func(elem string) bool {
+			return elem == "testdata" || elem == "vendor" || elem[0] == '.' || elem[0] == '_' || strings.Contains(elem, "...")
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
 func relPathExcludedByFilter(path string, pathIncluded func(string) bool) bool {
 	path = strings.TrimPrefix(filepath.ToSlash(path), "/")
 	return !pathIncluded(path)
