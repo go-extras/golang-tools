@@ -34,7 +34,10 @@ replace example.org/ext v0.0.0 => ./ext
 //@mcptool("go_symbol_references", `{"symbol":"ext.Far"}`, output=far, brief=true)
 //@mcptool("go_symbol_references", `{"symbol":"near.Far"}`, output=far, brief=true)
 //@mcptool("go_symbol_references", `{"symbol":"Mixed"}`, output=mixed, brief=true)
-//@mcptool("go_symbol_references", `{"symbol":"Same"}`, output=same)
+//@mcptool("go_symbol_references", `{"symbol":"Same"}`, output=same, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"Same"}`, output=sameLong)
+//@mcptool("go_symbol_references", `{"symbol":"Run"}`, output=everyRun, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"Many"}`, output=many)
 //@mcptool("go_symbol_references", `{"symbol":"a.Missing"}`, output=missing)
 
 // A file that does not know the symbol does not matter. One that does goes first.
@@ -48,7 +51,8 @@ replace example.org/ext v0.0.0 => ./ext
 //@mcptool("go_symbol_references", `{"symbol":"a.Foo|job.Run|a.Missing|Mixed"}`, output=several, brief=true)
 //@mcptool("go_symbol_references", `{"symbol":"T.Bar\\|nowhere"}`, output=severalLong)
 //@mcptool("go_symbol_references", `{"symbol":"Foo|Foo"}`, output=aFooBrief, brief=true)
-//@mcptool("go_symbol_references", `{"symbol":"a.Missing|Same"}`, output=noneOfSeveral)
+//@mcptool("go_symbol_references", `{"symbol":"a.Missing|Many"}`, output=noneOfSeveral)
+//@mcptool("go_symbol_references", `{"symbol":"Same|Foo"}`, output=sameAndFoo, brief=true)
 //@mcptool("go_symbol_references", `{"symbol":"Foo|n1|n2|n3|n4|n5|n6|n7|n8|n9|Mixed|job.Run"}`, output=tooMany, brief=true)
 //@mcptool("go_symbol_references", `{"symbol":"n1|n2|n3|n4|n5|n6|n7|n8|n9|n10|Foo"}`, output=noneOfTooMany, brief=true)
 
@@ -99,6 +103,21 @@ func Same() {}
 func Mixed() {}
 
 type other struct{ Mixed int }
+
+-- d/d.go --
+package d
+
+type (
+	t1 struct{ Many int }
+	t2 struct{ Many int }
+	t3 struct{ Many int }
+	t4 struct{ Many int }
+	t5 struct{ Many int }
+	t6 struct{ Many int }
+	t7 struct{ Many int }
+	t8 struct{ Many int }
+	t9 struct{ Many int }
+)
 
 -- ext/go.mod --
 module example.org/ext
@@ -176,9 +195,50 @@ c/c.go
 Other symbols have the same name. Their references are not listed:
 - c.other.Mixed c/c.go:22
 -- @same --
-Same is ambiguous. Qualify it with the package path and the type, or set file:
-- b.Same b/b.go:9
-- c.Same c/c.go:18
+2 declarations have the name Same:
+b.Same b/b.go:9: References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
+b/b.go
+	9 declaration: func Same() {}
+c.Same c/c.go:18: References: 1 in 1 files, with the declaration.
+c/c.go
+	18 declaration: func Same() {}
+-- @sameLong --
+2 declarations have the name Same:
+b.Same b/b.go:9: The object has 1 references. Their locations are listed below
+Reference 1
+Located in the file: $WORKDIR/b/b.go
+The reference is located on line 9, which has content `func Same() {}`
+The reference is the declaration of function Same of package example.com/b
+
+c.Same c/c.go:18: The object has 1 references. Their locations are listed below
+Reference 1
+Located in the file: $WORKDIR/c/c.go
+The reference is located on line 18, which has content `func Same() {}`
+The reference is the declaration of function Same of package example.com/c
+
+-- @everyRun --
+2 declarations have the name Run:
+c.Runner.Run c/c.go:5: References: 2 in 1 files, with the declaration. Paths are relative to $WORKDIR
+c/c.go
+	5 declaration in Runner: type Runner interface{ Run() }
+	14 in start: r.Run()
+Uses of its implementations in the workspace are included.
+c.job.Run c/c.go:9: References: 1 in 1 files, with the declaration.
+c/c.go
+	9 declaration: func (j job) Run() { println(j.name) }
+Uses through interfaces of the workspace are included.
+1 more of its references are in the list of a declaration above.
+-- @many --
+Many is ambiguous. Qualify it with the package path and the type, or set file:
+- d.t1.Many d/d.go:4
+- d.t2.Many d/d.go:5
+- d.t3.Many d/d.go:6
+- d.t4.Many d/d.go:7
+- d.t5.Many d/d.go:8
+- d.t6.Many d/d.go:9
+- d.t7.Many d/d.go:10
+- d.t8.Many d/d.go:11
+- d.t9.Many d/d.go:12
 -- @cSame --
 References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
 c/c.go
@@ -219,9 +279,30 @@ The reference is the declaration of method T.Bar of package example.com/a
 nowhere: no symbol nowhere in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
 -- @noneOfSeveral --
 a.Missing: no symbol a.Missing in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
-Same: Same is ambiguous. Qualify it with the package path and the type, or set file:
-- b.Same b/b.go:9
-- c.Same c/c.go:18
+Many: Many is ambiguous. Qualify it with the package path and the type, or set file:
+- d.t1.Many d/d.go:4
+- d.t2.Many d/d.go:5
+- d.t3.Many d/d.go:6
+- d.t4.Many d/d.go:7
+- d.t5.Many d/d.go:8
+- d.t6.Many d/d.go:9
+- d.t7.Many d/d.go:10
+- d.t8.Many d/d.go:11
+- d.t9.Many d/d.go:12
+-- @sameAndFoo --
+Same: 2 declarations have the name Same:
+b.Same b/b.go:9: References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
+b/b.go
+	9 declaration: func Same() {}
+c.Same c/c.go:18: References: 1 in 1 files, with the declaration.
+c/c.go
+	18 declaration: func Same() {}
+Foo: References: 3 in 2 files, with the declaration.
+a/a.go
+	3 declaration: func Foo() {}
+	6 in callFoo: Foo()
+b/b.go
+	6 in callFoo: a.Foo()
 -- @tooMany --
 Foo: References: 3 in 2 files, with the declaration. Paths are relative to $WORKDIR
 a/a.go

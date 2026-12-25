@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -28,6 +29,10 @@ type symbolReferencesParams struct {
 	Symbol string `json:"symbol" jsonschema:"the symbol, such as Foo, T.Method, T.Field or lib.T.Method, or several of them, such as Foo|T.Method. Without file, qualify it with its package name or path, such as lib.Foo or example.com/lib.T.Method, unless the name is unique"`
 	File   string `json:"file,omitempty" jsonschema:"the absolute path to a file that declares or uses the symbol. Omit it if you know only the name"`
 }
+
+// referencesMaxSame is the number of declarations with the same name that have
+// their references in one answer.
+const referencesMaxSame = 8
 
 // symbolReferencesHandler is the handler for the "go_symbol_references" tool.
 // It finds all references to the requested symbols and describes their
@@ -89,33 +94,64 @@ func (list *referenceList) result() *mcp.CallToolResult {
 	return result
 }
 
-// listReferences adds the references of one symbol after a label.
+// listReferences adds the references of one symbol after a label. If a few
+// declarations have the name, it adds the references of each one.
 func (h *handler) listReferences(ctx context.Context, list *referenceList, path, symbol, label string) error {
-	snapshot, release, loc, others, err := h.findSymbol(ctx, path, symbol)
+	snapshot, release, found, others, err := h.findSymbols(ctx, path, symbol)
 	if err != nil {
 		return err
 	}
 	defer release()
 
-	declFH, err := snapshot.ReadFile(ctx, loc.URI)
-	if err != nil {
-		return err
-	}
-	refs, err := golang.References(ctx, snapshot, declFH, loc.Range, true)
-	if err != nil {
-		return err
-	}
 	root := snapshot.Folder().Path()
-	if list.brief && len(refs) > 0 {
-		list.texts = append(list.texts, label+briefReferences(ctx, snapshot, refs, list.symbols, root != list.root)+throughInterfaces(ctx, snapshot, loc))
-		list.root = root
-	} else {
-		text, err := formatReferences(ctx, snapshot, refs)
+	if len(found) > referencesMaxSame {
+		return ambiguousError(root, symbol, found)
+	}
+	var texts []string
+	if len(found) > 1 {
+		texts = append(texts, fmt.Sprintf("%s%d declarations have the name %s:\n", label, len(found), symbol))
+	}
+	named := list.root
+	listed := make(map[protocol.Location]bool)
+	for _, decl := range found {
+		declFH, err := snapshot.ReadFile(ctx, decl.loc.URI)
 		if err != nil {
 			return err
 		}
-		list.texts = append(list.texts, label+text)
+		refs, err := golang.References(ctx, snapshot, declFH, decl.loc.Range, true)
+		if err != nil {
+			return err
+		}
+		// Methods that implement the same interface share its uses.
+		all := len(refs)
+		refs = slices.DeleteFunc(refs, func(ref protocol.Location) bool { return listed[ref] })
+		for _, ref := range refs {
+			listed[ref] = true
+		}
+		if len(found) > 1 {
+			label = fmt.Sprintf("%s.%s %s:%d: ", decl.pkg.Name, decl.name, shortPath(root, decl.loc.URI), decl.loc.Range.Start.Line+1)
+		}
+		repeated := all - len(refs)
+		if len(refs) == 0 && repeated > 0 {
+			texts = append(texts, fmt.Sprintf("%sall %d references are in the list of a declaration above.\n", label, repeated))
+			continue
+		}
+		if list.brief && len(refs) > 0 {
+			texts = append(texts, label+briefReferences(ctx, snapshot, refs, list.symbols*len(found), root != named)+throughInterfaces(ctx, snapshot, decl.loc))
+			named = root
+		} else {
+			text, err := formatReferences(ctx, snapshot, refs)
+			if err != nil {
+				return err
+			}
+			texts = append(texts, label+text)
+		}
+		if repeated > 0 {
+			texts = append(texts, fmt.Sprintf("%d more of its references are in the list of a declaration above.\n", repeated))
+		}
 	}
+	list.root = named
+	list.texts = append(list.texts, texts...)
 	if len(others) > 0 {
 		list.texts = append(list.texts, "Other symbols have the same name. Their references are not listed:"+listNamed(root, others)+"\n")
 	}
@@ -134,19 +170,6 @@ func throughInterfaces(ctx context.Context, snapshot *cache.Snapshot, loc protoc
 		}
 	}
 	return ""
-}
-
-// findSymbol is like findSymbols for a symbol that must have one meaning.
-func (h *handler) findSymbol(ctx context.Context, path, symbol string) (_ *cache.Snapshot, release func(), loc protocol.Location, others []named, err error) {
-	snapshot, release, found, others, err := h.findSymbols(ctx, path, symbol)
-	if err != nil {
-		return nil, nil, loc, nil, err
-	}
-	if len(found) > 1 {
-		defer release()
-		return nil, nil, loc, nil, ambiguousError(snapshot.Folder().Path(), symbol, found)
-	}
-	return snapshot, release, found[0].loc, others, nil
 }
 
 // findSymbols returns the declarations that a symbol can mean, at least one,
