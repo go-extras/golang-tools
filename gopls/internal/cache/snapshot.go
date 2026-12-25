@@ -168,6 +168,9 @@ type Snapshot struct {
 	// shouldLoad tracks packages that need to be reloaded, mapping a PackageID
 	// to the package paths that should be used to reload it
 	//
+	// A directory in which a file of a new package may have been created on
+	// disk is an entry, too. Its name is both the ID and the path.
+	//
 	// When we try to load a package, we clear it from the shouldLoad map
 	// regardless of whether the load succeeded, to prevent endless loads.
 	// Concurrent workspace reloads consuming shouldLoad are serialized by view.reloadSema.
@@ -1869,6 +1872,17 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		filePackageIDs := invalidatedPackageIDs(uri, s.meta.ForFile, pkgFileChanged)
 		for id := range filePackageIDs {
 			directIDs[id] = directIDs[id] || invalidateMetadata // may insert 'false'
+		}
+
+		// A file on disk in a directory without a known package may start a
+		// new package. Until a loaded package imports it, only a request for
+		// the file itself would load it (see MetadataForFile). An editor makes
+		// such a request when it opens the file. A client that only writes
+		// files does not, so queries by name would miss the package.
+		if invalidateMetadata && !reinit && newExists && !newOpen && len(filePackageIDs) == 0 {
+			if dir := uri.DirPath(); s.view.includesDir(dir) {
+				result.shouldLoad.Set(PackageID(dir), []PackagePath{PackagePath(dir)}, nil)
+			}
 		}
 
 		// contentChanged reports whether the content of

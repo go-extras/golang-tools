@@ -7,9 +7,11 @@ package cache
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -596,5 +598,123 @@ func TestReloadWorkspaceSerialization(t *testing.T) {
 
 	if loads := atomic.LoadUint64(&loadID) - before; loads != 1 {
 		t.Errorf("concurrent awaitLoaded executed %d package loads, want 1", loads)
+	}
+}
+
+// TestLoadNewPackage checks that the workspace gets a package whose files are
+// created on disk after the initial load, although no request names them and no
+// loaded package imports it.
+func TestLoadNewPackage(t *testing.T) {
+	testenv.NeedsExec(t)
+	t.Setenv("GOPACKAGESDRIVER", "off")
+
+	const goMod = "module example.com/a\ngo 1.18\n"
+	workspace := func(pkgs ...PackagePath) []PackagePath { return append([]PackagePath{"example.com/a"}, pkgs...) }
+	type step struct {
+		write map[string]string // files to create or change on disk
+		want  []PackagePath     // workspace packages afterward
+		loads uint64            // expected number of loads
+	}
+	for _, tt := range []struct {
+		name  string
+		files map[string]string // besides go.mod and a.go
+		steps []step
+	}{
+		{"package", nil, []step{
+			{map[string]string{"b/b.go": "package b\n"}, workspace("example.com/a/b"), 1},
+			{map[string]string{"b/b.go": "package b\n\nvar B int\n"}, workspace("example.com/a/b"), 0},
+		}},
+		{"several packages", nil, []step{
+			{map[string]string{"b/b.go": "package b\n", "c/d/d.go": "package d\n"}, workspace("example.com/a/b", "example.com/a/c/d"), 1},
+		}},
+		{"test only", nil, []step{
+			{map[string]string{"b/b_test.go": "package b_test\n"}, workspace("example.com/a/b_test"), 1},
+		}},
+		{"header follows", nil, []step{
+			{map[string]string{"b/b.go": ""}, workspace("example.com/a/b"), 1}, // with an error
+			{map[string]string{"b/b.go": "package b\n"}, workspace("example.com/a/b"), 1},
+		}},
+		{"import of a missing package", map[string]string{"use/use.go": "package use\n\nimport _ \"example.com/a/b\"\n"}, []step{
+			{map[string]string{"b/b.go": "package b\n"}, workspace("example.com/a/b", "example.com/a/use"), 1},
+		}},
+		{"outside the pattern", nil, []step{
+			{map[string]string{"testdata/b/b.go": "package b\n", "_c/c.go": "package c\n", ".d/d.go": "package d\n"}, workspace(), 0},
+		}},
+		{"nested module", map[string]string{"n/go.mod": "module example.com/n\n"}, []step{
+			{map[string]string{"n/n.go": "package n\n", "b/b.go": "package b\n"}, workspace("example.com/a/b"), 1},
+			{map[string]string{"n/n.go": "package n\n\nvar N int\n"}, workspace("example.com/a/b"), 0},
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]string{"go.mod": goMod, "a.go": "package a\n"}
+			maps.Copy(files, tt.files)
+			dir := writeFiles(t, files)
+
+			ctx := t.Context()
+			session := NewSession(ctx, New(nil))
+			defer session.Shutdown(ctx)
+			opts := settings.DefaultOptions()
+			env, err := FetchGoEnv(ctx, protocol.URIFromPath(dir), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			folder := &Folder{Dir: protocol.URIFromPath(dir), Name: "a", Options: opts, Env: *env}
+			view, snapshot, release, err := session.NewView(ctx, folder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = snapshot.awaitLoaded(ctx)
+			release()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for i, step := range tt.steps {
+				var mods []file.Modification
+				for name, content := range step.write {
+					filename := filepath.Join(dir, name)
+					action := file.Change
+					if _, err := os.Stat(filename); err != nil {
+						action = file.Create
+					}
+					if err := os.MkdirAll(filepath.Dir(filename), 0777); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filename, []byte(content), 0666); err != nil {
+						t.Fatal(err)
+					}
+					mods = append(mods, file.Modification{URI: protocol.URIFromPath(filename), Action: action, OnDisk: true})
+				}
+				if _, err := session.DidModifyFiles(ctx, mods); err != nil {
+					t.Fatal(err)
+				}
+				snapshot, release, err := view.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := atomic.LoadUint64(&loadID)
+				pkgs, err := snapshot.WorkspaceMetadata(ctx)
+				if err == nil {
+					_, err = snapshot.WorkspaceMetadata(ctx) // must not load again
+				}
+				release()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []PackagePath
+				for _, pkg := range pkgs {
+					if !slices.Contains(got, pkg.PkgPath) {
+						got = append(got, pkg.PkgPath)
+					}
+				}
+				slices.Sort(got)
+				if diff := cmp.Diff(step.want, got); diff != "" {
+					t.Errorf("step %d: workspace packages mismatch (-want +got):\n%s", i, diff)
+				}
+				if loads := atomic.LoadUint64(&loadID) - before; loads != step.loads {
+					t.Errorf("step %d: %d loads, want %d", i, loads, step.loads)
+				}
+			}
+		})
 	}
 }
