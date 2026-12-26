@@ -308,7 +308,7 @@ func (s *server) codeActionsMatchingDiagnostics(ctx context.Context, uri protoco
 	// Unbundled fixes are looked up in the diagnostic cache populated by
 	// the initial push. A saved-file keeper defers that work until a request
 	// actually needs it. Use the same snapshot and the full diagnostic path.
-	if len(unbundled) > 0 && s.deferInitialDiagnostics(snapshot) {
+	if len(unbundled) > 0 && s.defersDiagnostics(snapshot) {
 		diagnostics, err := s.diagnose(ctx, snapshot, false)
 		if err != nil {
 			return nil, err
@@ -327,8 +327,11 @@ func (s *server) codeActionsMatchingDiagnostics(ctx context.Context, uri protoco
 	return actions, nil
 }
 
-func (s *server) deferInitialDiagnostics(snapshot *cache.Snapshot) bool {
-	return s.keeper && snapshot.CleanInitialModule() && len(snapshot.Overlays()) == 0
+// defersDiagnostics reports whether nobody reads the diagnostics that the
+// server would push for a snapshot. A change of one package affects all that
+// import it, so the push would check most of a module after each saved edit.
+func (s *server) defersDiagnostics(snapshot *cache.Snapshot) bool {
+	return s.keeper && len(snapshot.Overlays()) == 0
 }
 
 func codeActionsForDiagnostic(ctx context.Context, snapshot *cache.Snapshot, sd *cache.Diagnostic, pd *protocol.Diagnostic, enabled func(protocol.CodeActionKind) bool) ([]protocol.CodeAction, error) {
