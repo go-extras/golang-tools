@@ -15,7 +15,8 @@ import (
 
 // SetWorkspaceVerifier installs the verifier for complete, self-contained
 // vendored workspaces. See goplsdengine.Engine.SetWorkspaceVerifier.
-func (c *Cache) SetWorkspaceVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool)) {
+func (c *Cache) SetWorkspaceVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool), read func(context.Context, string, string) ([]byte, bool)) {
+	c.initialLists.read = read
 	c.initialLists.workspace = inventoryVerifier(verify)
 }
 

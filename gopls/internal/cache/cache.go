@@ -123,6 +123,7 @@ type Cache struct {
 	id string
 
 	initialLists initialLists
+	lists        listStore
 
 	// diskParses shares work only while a session holds a matching entry
 	// in its parse cache. Always evict the last reference, even if the

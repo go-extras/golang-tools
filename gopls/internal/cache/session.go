@@ -48,6 +48,7 @@ func NewSession(ctx context.Context, c *Cache) *Session {
 		overlayFS:   newOverlayFS(c),
 		parseCache:  newParseCache(1 * time.Minute), // keep recently parsed files for a minute, to optimize typing CPU
 		viewMap:     make(map[protocol.DocumentURI]*View),
+		listSource:  listSourceOf(ctx),
 	}
 	if sharing.enabled.Load() {
 		s.parseCache.disk = &c.diskParses
@@ -80,6 +81,8 @@ type Session struct {
 	snapshotWG sync.WaitGroup
 
 	parseCache *parseCache
+
+	listSource *ListSource // nil without an embedding host
 
 	*overlayFS
 }
@@ -249,6 +252,7 @@ func (s *Session) createView(ctx context.Context, def *viewDefinition) (*View, *
 		id:                   strconv.FormatInt(index, 10),
 		gocmdRunner:          s.gocmdRunner,
 		initialLists:         &s.cache.initialLists,
+		listSource:           s.listSource,
 		initialWorkspaceLoad: make(chan struct{}),
 		initializationSema:   make(chan struct{}, 1),
 		reloadSema:           make(chan struct{}, 1),

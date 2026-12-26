@@ -95,8 +95,7 @@ func TestWorkspaceListHandoff(t *testing.T) {
 	open(moduleOnly, original, "", true, false)
 
 	c := New(nil)
-	c.SetModuleVerifier(verify, read)
-	c.SetWorkspaceVerifier(verify)
+	c.SetWorkspaceVerifier(verify, read)
 	open(c, original, "", true, false)
 	open(c, original, "", false, false)
 	open(c, "func F() int {return missing}\n", "", false, true)

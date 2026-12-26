@@ -97,7 +97,7 @@ func cloneSymbolResults(res []protocol.SymbolInformation) []protocol.SymbolInfor
 // initial file reads can index files inside the module for both views.
 // The caller holds s.mu.
 func (s *Snapshot) initialSymbolIndexLocked() bool {
-	return s.initialSources && s.view.initialLists != nil && s.view.initialLists.verify != nil &&
+	return s.initialSources && s.view.handsOverLists() &&
 		s.view.parseCache != nil && s.view.parseCache.symbols != nil
 }
 

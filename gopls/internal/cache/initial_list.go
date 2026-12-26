@@ -14,8 +14,8 @@ import (
 	"sync"
 
 	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/pathutil"
-	"golang.org/x/tools/internal/packagesinternal"
 )
 
 // initialLists hands the result of a clean module or workspace query from
@@ -104,6 +104,15 @@ func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package, inven
 // loadPackages returns the packages for this snapshot. If finish is
 // non-nil, the caller must call it before releasing the load context.
 func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, func(), error) {
+	if source := s.view.listSource; source != nil && source.open() {
+		if id, ok := s.listID(cfg, query, scopes); ok {
+			filtered := s.view.filterFunc()
+			pkgs, err := source.load(cfg, id, query, scopes, func(dir string) bool {
+				return filtered(protocol.URIFromPath(dir)) || hiddenBelow(cfg.Dir, dir)
+			})
+			return pkgs, nil, err
+		}
+	}
 	l := s.view.initialLists
 	key, eligible := s.listKey(cfg, query, scopes)
 	ctx := cfg.Context
@@ -129,9 +138,7 @@ func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []l
 			}
 		}
 	}
-	pkgs, err := packages.Load(cfg, query...)
-	sharing.loads.Add(1)
-	sharing.loadedPackages.Add(int64(len(pkgs)))
+	pkgs, err := loadPackageList(cfg, query)
 	if eligible && err == nil && ctx.Err() == nil &&
 		(!key.workspace || len(inventory.files) != 0) && key.clean(scopes, pkgs) && key.covers(pkgs) {
 		list := initialList{s.view, key, pkgs, inventory}
@@ -247,28 +254,10 @@ func (k listKey) covers(pkgs []*packages.Package) bool {
 		if seen[pkg] {
 			return true
 		}
-		if len(seen) >= 8192 || len(pkg.Errors) > 0 || len(packagesinternal.GetDepsErrors(pkg)) > 0 ||
-			!packagesinternal.FromSourceList(pkg) {
+		if len(seen) >= 8192 || !k.coversPackage(pkg) {
 			return false
 		}
 		seen[pkg] = true
-		if !isTestMain(pkg) {
-			if !k.contains(pkg.Dir) {
-				return false
-			}
-			for _, group := range [][]string{pkg.GoFiles, pkg.CompiledGoFiles, pkg.IgnoredFiles, pkg.OtherFiles, pkg.EmbedFiles} {
-				for _, path := range group {
-					if !k.contains(path) {
-						return false
-					}
-				}
-			}
-			for mod := pkg.Module; mod != nil; mod = mod.Replace {
-				if mod.Error != nil || mod.Dir != "" && !k.contains(mod.Dir) || mod.GoMod != "" && !k.contains(mod.GoMod) {
-					return false
-				}
-			}
-		}
 		for _, dep := range pkg.Imports {
 			if !visit(dep) {
 				return false

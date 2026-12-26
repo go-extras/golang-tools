@@ -13,6 +13,8 @@ import (
 
 func TestSourceFileSelection(t *testing.T) {
 	const mode = LoadImports | NeedDeps | NeedTypesSizes | needInternalDepsErrors | trySourceFiles
+	needsCompiler.Store("/needs/cgo", true)
+	defer needsCompiler.Delete("/needs/cgo")
 	base := []string{"CGO_ENABLED=1", "GOENV=off", "CGO_ENABLED=0", "GOFLAGS=-mod=readonly"}
 	for _, test := range []struct {
 		name   string
@@ -26,7 +28,13 @@ func TestSourceFileSelection(t *testing.T) {
 		}, true},
 		{"not shared", func(c *Config) { c.Mode &^= trySourceFiles }, false},
 		{"implicit target", func(c *Config) { c.Env = nil }, false},
-		{"overridden cgo", func(c *Config) { c.Env = append(c.Env, "CGO_ENABLED=1") }, false},
+		{"cgo on Linux", func(c *Config) { c.Env = append(c.Env, "CGO_ENABLED=1", "GOOS=linux") }, false},
+		{"cgo for an unknown target", func(c *Config) { c.Env = append(c.Env, "CGO_ENABLED=1") }, false},
+		{"cgo on macOS", func(c *Config) { c.Env = append(c.Env, "GOOS=darwin", "CGO_ENABLED=1") }, true},
+		{"cgo after a failed attempt", func(c *Config) {
+			c.Env = append(c.Env, "GOOS=darwin", "CGO_ENABLED=1")
+			c.Dir = "/needs/cgo"
+		}, false},
 		{"go env file", func(c *Config) { c.Env = append(c.Env, "GOENV=/some/file") }, false},
 		{"experiment", func(c *Config) { c.Env = append(c.Env, "GOEXPERIMENT=simd") }, false},
 		{"coverage", func(c *Config) { c.Env = append(c.Env, "GOFLAGS=-cover") }, false},
