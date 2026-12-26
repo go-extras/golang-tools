@@ -85,6 +85,9 @@ type ListSource struct {
 	shared bool
 
 	mu       sync.Mutex
+	loading  int  // loads that use the source
+	loaded   bool // one of them has ended
+	ended    bool // see EndLoads
 	settled  bool
 	lists    []*storedList
 	flights  []*listFlight
@@ -111,6 +114,39 @@ func WithListSource(ctx context.Context, source *ListSource) context.Context {
 func listSourceOf(ctx context.Context) *ListSource {
 	source, _ := ctx.Value(listSourceKey{}).(*ListSource)
 	return source
+}
+
+// EndLoads reports whether the session has loaded its packages, and no such load
+// is running. Later loads then no longer use the source. A caller that does not
+// wait for the load itself needs this: only files that it looks at after
+// EndLoads has returned true can show that nothing was written during the load.
+func (l *ListSource) EndLoads() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ended = l.ended || l.settled || l.loaded && l.loading == 0
+	return l.ended
+}
+
+// begin reports whether a load can use the source. If so, the caller must call
+// end after the load.
+func (l *ListSource) begin() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.settled || l.ended {
+		return false
+	}
+	l.loading++
+	return true
+}
+
+func (l *ListSource) end() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.loading--
+	l.loaded = true
 }
 
 // Settle ends the use of the source. If nothing was written to the module
@@ -187,12 +223,6 @@ func (l *ListSource) listOutdated(changed map[protocol.DocumentURI]file.Handle) 
 		}
 	}
 	return files
-}
-
-func (l *ListSource) open() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return !l.settled
 }
 
 func (l *ListSource) propose(list *storedList) {
@@ -470,7 +500,9 @@ func (k listKey) dependencies(pkgs []*packages.Package, leftOut func(dir string)
 					continue
 				}
 				info, err := os.Lstat(path)
-				if err != nil {
+				// On Windows, only this comparison reads the identity of the
+				// file. Later it would find that of a replacement.
+				if err != nil || !os.SameFile(info, info) {
 					return false
 				}
 				paths[path] = info
