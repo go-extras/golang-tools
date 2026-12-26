@@ -45,6 +45,7 @@ const (
 	callsMaxFilters   = 4                // functions in through or avoid
 	callsMaxQuoted    = 30               // callers in a tree with source lines
 	callsMaxValues    = 8                // function values explained below an answer
+	callsMaxSimilar   = 40               // names like a missing one that are checked for functions
 	callsMaxWhen      = 3                // conditions shown for a call
 	callsExtra        = 5 * time.Second  // to look for more paths after the first
 	callsTimeout      = 18 * time.Second // of a search
@@ -273,8 +274,12 @@ func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callN
 		loc, err := symbolInFile(ctx, w.snapshot, protocol.URIFromPath(path), symbol)
 		if err != nil {
 			// The symbol can belong to a package that the file does not import.
-			if found, foundErr := w.resolve(ctx, "", symbol); foundErr == nil {
+			found, foundErr := w.resolve(ctx, "", symbol)
+			if foundErr == nil {
 				return found, nil
+			}
+			if missing, ok := errors.AsType[*noFunctionError](foundErr); ok && len(missing.similar) > 0 {
+				err = fmt.Errorf("%w. %s", err, missing.similarNames())
 			}
 			return nil, err
 		}
@@ -330,12 +335,56 @@ func (w *callWalker) resolve(ctx context.Context, path, symbol string) ([]*callN
 		return nil, err
 	}
 	if len(found) == 0 {
-		return nil, fmt.Errorf("no function or method %s in the workspace. Write it as package.Function or package.Type.Method, or set file", symbol)
+		similar, err := w.similarFunctions(ctx, index, symbol)
+		if err != nil {
+			return nil, err
+		}
+		return nil, &noFunctionError{symbol, w.root, similar}
 	}
 	if len(found) == 1 || !slices.ContainsFunc(found, func(n *callNode) bool { return !n.entry }) {
 		return found, nil // the entry points are for a request with from=main
 	}
 	return nil, w.ambiguous(symbol, found)
+}
+
+// similarFunctions returns the first functions and methods with a name like the
+// symbol, the closest first.
+func (w *callWalker) similarFunctions(ctx context.Context, index *nameIndex, symbol string) ([]named, error) {
+	var functions []named
+	similar := index.similar(symbol)
+	for _, candidate := range similar[:min(len(similar), callsMaxSimilar)] {
+		n, err := w.nodeAt(ctx, candidate.loc)
+		if err != nil {
+			return nil, err
+		}
+		if n == nil || n.value {
+			continue
+		}
+		if functions = append(functions, candidate); len(functions) == lookupMaxSimilar {
+			break
+		}
+	}
+	return functions, nil
+}
+
+// A noFunctionError says that no package of the workspace declares a function
+// or method with the name of a symbol.
+type noFunctionError struct {
+	symbol  string
+	root    string
+	similar []named // functions and methods, the closest first
+}
+
+func (e *noFunctionError) Error() string {
+	text := fmt.Sprintf("no function or method %s in the workspace. ", e.symbol)
+	if len(e.similar) == 0 {
+		return text + "Write it as package.Function or package.Type.Method, or set file"
+	}
+	return text + e.similarNames()
+}
+
+func (e *noFunctionError) similarNames() string {
+	return "Similar names:" + listNamed(e.root, e.similar)
 }
 
 func (w *callWalker) ambiguous(symbol string, nodes []*callNode) error {
