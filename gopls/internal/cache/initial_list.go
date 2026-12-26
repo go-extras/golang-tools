@@ -104,8 +104,9 @@ func (l *initialLists) put(v *View, key listKey, pkgs []*packages.Package, inven
 // loadPackages returns the packages for this snapshot. If finish is
 // non-nil, the caller must call it before releasing the load context.
 func (s *Snapshot) loadPackages(cfg *packages.Config, query []string, scopes []loadScope) ([]*packages.Package, func(), error) {
-	if source := s.view.listSource; source != nil && source.open() {
-		if id, ok := s.listID(cfg, query, scopes); ok {
+	if source := s.view.listSource; source != nil {
+		if id, ok := s.listID(cfg, query, scopes); ok && source.begin() {
+			defer source.end()
 			filtered := s.view.filterFunc()
 			pkgs, err := source.load(cfg, id, query, scopes, func(dir string) bool {
 				return filtered(protocol.URIFromPath(dir)) || hiddenBelow(cfg.Dir, dir)
