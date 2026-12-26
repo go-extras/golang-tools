@@ -38,6 +38,9 @@ type SharingStats struct {
 	// returned.
 	Loads          int64
 	LoadedPackages int64
+	// ReusedLists counts the loads that took the package list of an earlier
+	// one instead of running the go command.
+	ReusedLists int64
 	// Parses counts Go files parsed, and ParseHits the files found in a
 	// parse cache instead.
 	Parses    int64
@@ -90,6 +93,7 @@ var sharing struct {
 
 	loads          atomic.Int64
 	loadedPackages atomic.Int64
+	reusedLists    atomic.Int64
 	parses         atomic.Int64
 	parseHits      atomic.Int64
 	exportHits     atomic.Int64
@@ -205,6 +209,7 @@ func GetSharingStats() SharingStats {
 	return SharingStats{
 		Loads:          sharing.loads.Load(),
 		LoadedPackages: sharing.loadedPackages.Load(),
+		ReusedLists:    sharing.reusedLists.Load(),
 		Parses:         sharing.parses.Load(),
 		ParseHits:      sharing.parseHits.Load(),
 		ExportHits:     sharing.exportHits.Load(),

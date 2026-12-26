@@ -124,12 +124,36 @@ func (e *Engine) SetModuleVerifier(verify func(context.Context, string, string, 
 }
 
 // SetWorkspaceVerifier enables initial list handoffs for vendored go.work
-// workspaces. Install it before opening sessions. The function has the
-// SetModuleVerifier contract and must also prove that the workspace,
+// workspaces. Install it before opening sessions. The functions have the
+// SetModuleVerifier contract. The verifier must also prove that the workspace,
 // every local replacement and all participating modules are contained
 // in the checkout. The paths in the inventory are relative to its root.
-func (e *Engine) SetWorkspaceVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool)) {
-	e.cache.SetWorkspaceVerifier(verify)
+func (e *Engine) SetWorkspaceVerifier(verify func(context.Context, string, string, string) ([32]byte, [32]byte, [32]byte, map[string][32]byte, bool), read func(context.Context, string, string) ([]byte, bool)) {
+	e.cache.SetWorkspaceVerifier(verify, read)
+}
+
+// PackageLists lets one session use the package lists of earlier loads.
+type PackageLists = cache.ListSource
+
+// PackageLists returns the lists for one session. The inputs function returns
+// a digest of everything in the module at root and in the Go SDK that decides
+// which packages the go command lists for root/... with tests, and with which
+// files and imports. It need not cover directories that the directory filters
+// exclude or whose name begins with a period. It describes the module before
+// the session starts.
+//
+// If shared is set, a session that starts later waits for the list of this
+// session instead of loading the same module itself. As soon as the caller
+// knows whether the module has changed since the digest, and before it tells
+// the session about any change, it must call Settle or Outdate. It must also
+// call Settle when the session ends.
+func (e *Engine) PackageLists(inputs func(ctx context.Context, root, sdk string) (digest [32]byte, ok bool), shared bool) *PackageLists {
+	return e.cache.NewListSource(inputs, shared)
+}
+
+// WithPackageLists returns a context for ServeLSP or ServeKeeper.
+func WithPackageLists(ctx context.Context, lists *PackageLists) context.Context {
+	return cache.WithListSource(ctx, lists)
 }
 
 // ServeLSP serves one LSP session over conn. It returns when the

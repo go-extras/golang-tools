@@ -104,6 +104,7 @@ type View struct {
 
 	initialLists *initialLists
 	listClosed   bool // guarded by initialLists.mu
+	listSource   *ListSource
 
 	// baseCtx is the context handed to NewView. This is the parent of all
 	// background contexts created for this view.
