@@ -95,6 +95,18 @@ func TestNameWords(t *testing.T) {
 	}
 }
 
+func TestNoFunctionError(t *testing.T) {
+	const start = "no function or method lock in the workspace. "
+	e := &noFunctionError{symbol: "lock", root: "/m"}
+	if got, want := e.Error(), start+"Write it as package.Function or package.Type.Method, or set file"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	e.similar = []named{{pkg: &metadata.Package{Name: "app"}, name: "Row.Lock", loc: protocol.Location{URI: "file:///m/app.go"}}}
+	if got, want := e.Error(), start+"Similar names:\n- app.Row.Lock app.go:1"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestNoSymbolError(t *testing.T) {
 	const start = "no symbol lock in the workspace or in a package that it imports. "
 	near := func(n int) *noSymbolError {
