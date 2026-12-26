@@ -263,6 +263,45 @@ func (s *server) diagnoseSnapshot(ctx context.Context, snapshot *cache.Snapshot,
 		return
 	}
 	s.updateDiagnostics(ctx, snapshot, diagnostics, true)
+	if s.defersDiagnostics(snapshot) {
+		s.prepareAffected(ctx, snapshot, changedURIs)
+	}
+}
+
+// maxPreparedPackages is small enough to follow each saved edit.
+const maxPreparedPackages = 64
+
+// prepareAffected checks the packages that saved changes affect, if there are
+// few, so that a question about them does not have to wait. For a package that
+// most of the module imports, only a question is worth the work.
+func (s *server) prepareAffected(ctx context.Context, snapshot *cache.Snapshot, uris []protocol.DocumentURI) {
+	graph := snapshot.MetadataGraph()
+	var changed []metadata.PackageID
+	for _, uri := range uris {
+		for _, mp := range graph.ForFile[uri] {
+			changed = append(changed, mp.ID)
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	var affected []metadata.PackageID
+	for id := range graph.ReverseReflexiveTransitiveClosure(changed...) {
+		if snapshot.IsWorkspacePackage(id) {
+			affected = append(affected, id)
+		}
+	}
+	if len(affected) == 0 || len(affected) > maxPreparedPackages {
+		return
+	}
+	run, err := s.diagnosticsGate.enter(ctx)
+	if err != nil {
+		return
+	}
+	defer run.finish()
+	if _, err := snapshot.PackageDiagnostics(ctx, affected...); err != nil && ctx.Err() == nil {
+		event.Error(ctx, "warning: preparing changed packages", err, snapshot.Labels()...)
+	}
 }
 
 // primeEditedPackage lets completion use the checked overlay before a
@@ -464,7 +503,7 @@ func (s *server) diagnose(ctx context.Context, snapshot *cache.Snapshot, push bo
 	// A keeper waits for the same initialization and error reporting as an
 	// editor. Its MCP requests compute workspace and file diagnostics directly
 	// from the live snapshot. Only unbundled quick fixes need the push cache.
-	if push && s.deferInitialDiagnostics(snapshot) {
+	if push && s.defersDiagnostics(snapshot) {
 		return diagnostics, nil
 	}
 
