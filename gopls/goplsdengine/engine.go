@@ -145,8 +145,9 @@ type PackageLists = cache.ListSource
 // If shared is set, a session that starts later waits for the list of this
 // session instead of loading the same module itself. As soon as the caller
 // knows whether the module has changed since the digest, and before it tells
-// the session about any change, it must call Settle or Outdate. It must also
-// call Settle when the session ends.
+// the session about any change, it must call Settle or Outdate. For a session
+// whose load it does not wait for, EndLoads tells from when on a look at the
+// files covers the whole load. It must also call Settle when the session ends.
 func (e *Engine) PackageLists(inputs func(ctx context.Context, root, sdk string) (digest [32]byte, ok bool), shared bool) *PackageLists {
 	return e.cache.NewListSource(inputs, shared)
 }

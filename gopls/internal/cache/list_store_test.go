@@ -137,6 +137,49 @@ func (f *listFixture) loaded(s *Snapshot, before SharingStats, loads, reused int
 	}
 }
 
+// A host that does not wait for the load must not settle the source before its
+// end, and a load that begins later must not add a list.
+func TestListSourceEndLoads(t *testing.T) {
+	source := New(nil).NewListSource(nil, false)
+	if source.EndLoads() {
+		t.Error("the loads ended before the first one began")
+	}
+	if !source.begin() || !source.begin() {
+		t.Fatal("a load cannot use the source")
+	}
+	source.end()
+	if source.EndLoads() {
+		t.Error("the loads ended while one is running")
+	}
+	source.end()
+	if !source.EndLoads() || !source.EndLoads() {
+		t.Error("the loads did not end")
+	}
+	if source.begin() {
+		t.Error("a later load uses the source")
+	}
+
+	settled := New(nil).NewListSource(nil, false)
+	settled.Settle(false)
+	if !settled.EndLoads() || settled.begin() {
+		t.Error("a load can use a settled source")
+	}
+	if none := (*ListSource)(nil); !none.EndLoads() {
+		t.Error("a session without a source has loads")
+	}
+
+	f := newListFixture(t, "0")
+	before := GetSharingStats()
+	first := f.open(f.module(t.TempDir(), 1))
+	f.loaded(first.snapshot, before, 1, 0)
+	if !first.source.EndLoads() {
+		t.Fatal("the load of the session did not end")
+	}
+	first.source.Settle(true)
+	before = GetSharingStats()
+	f.loaded(f.open(f.module(t.TempDir(), 1)).snapshot, before, 0, 1)
+}
+
 func TestStoredPackageList(t *testing.T) {
 	for name, cgo := range map[string]string{"without cgo": "0", "with cgo": "1"} {
 		t.Run(name, func(t *testing.T) {
