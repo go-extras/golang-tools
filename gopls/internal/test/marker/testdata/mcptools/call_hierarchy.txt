@@ -20,6 +20,8 @@ go 1.23
 //@mcptool("go_call_hierarchy", `{"symbol":"web.page.ServeHTTP"}`, output=outside)
 //@mcptool("go_call_hierarchy", `{"from":"main.main","symbol":"web.page.ServeHTTP"}`, output=nopath)
 //@mcptool("go_call_hierarchy", `{"symbol":"engine.Missing"}`, output=missing)
+//@mcptool("go_call_hierarchy", `{"symbol":"engine.Proc"}`, output=similar)
+//@mcptool("go_call_hierarchy", `{"file":"$WORKDIR/web/web.go","symbol":"Proc"}`, output=similarfile)
 //@mcptool("go_call_hierarchy", `{"symbol":"Engine.Process","depth":1,"include_tests":true}`, output=tests)
 //@mcptool("go_call_hierarchy", `{"symbol":"Process","depth":1,"include_tests":true}`, output=tests)
 //@mcptool("go_call_hierarchy", `{"symbol":"Start"}`, output=ambiguous)
@@ -277,6 +279,14 @@ Functions without a caller where the search ended:
 - web.page.ServeHTTP web/web.go:7 [implements http.Handler.ServeHTTP, code outside the workspace can call it]
 -- @missing --
 no function or method engine.Missing in the workspace. Write it as package.Function or package.Type.Method, or set file
+-- @similar --
+no function or method engine.Proc in the workspace. Similar names:
+- engine.Engine.Process engine/engine.go:38
+- engine.TestProcess engine/engine_test.go:5
+-- @similarfile --
+failed to resolve name "Proc". Similar names:
+- engine.Engine.Process engine/engine.go:38
+- engine.TestProcess engine/engine_test.go:5
 -- @ambiguous --
 Start is ambiguous. Qualify it with the package path, or set file:
 - engine.Processor.Start engine/engine.go:6
