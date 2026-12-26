@@ -1782,16 +1782,18 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		return !oldFH.SameContentsOnDisk() || oldFH.Identity() != newFH.Identity()
 	}
 
+	listOutdated := s.view.listSource.listOutdated(changedFiles)
+
 	// Reinitialize if any workspace mod file has changed on disk.
 	for uri, newFH := range changedFiles {
-		if result.view.workspaceModFiles.Contains(uri) && changedOnDisk(oldFiles[uri], newFH) {
+		if result.view.workspaceModFiles.Contains(uri) && (listOutdated[uri] || changedOnDisk(oldFiles[uri], newFH)) {
 			reinit = true
 		}
 	}
 
 	// Finally, process sumfile changes that may affect loading.
 	for uri, newFH := range changedFiles {
-		if !changedOnDisk(oldFiles[uri], newFH) {
+		if !listOutdated[uri] && !changedOnDisk(oldFiles[uri], newFH) {
 			continue // like with go.mod files, we only reinit when things change on disk
 		}
 		dir, base := filepath.Split(uri.Path())
@@ -1856,7 +1858,11 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		// but what the Go command sees.
 		var invalidateMetadata, pkgFileChanged, importDeleted bool
 		if strings.HasSuffix(uri.Path(), ".go") {
-			invalidateMetadata, pkgFileChanged, importDeleted = metadataChanges(ctx, s, oldFH, newFH)
+			if listOutdated[uri] {
+				invalidateMetadata, pkgFileChanged, importDeleted = true, true, true // as for a new header
+			} else {
+				invalidateMetadata, pkgFileChanged, importDeleted = metadataChanges(ctx, s, oldFH, newFH)
+			}
 		}
 		if invalidateMetadata {
 			// If this is a metadata-affecting change, perhaps a reload will succeed.

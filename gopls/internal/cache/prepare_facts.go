@@ -93,7 +93,7 @@ func (s *Snapshot) PrepareDependencyFacts(workspace []*metadata.Package) {
 
 func (s *Snapshot) dependencyTask(workspace []*metadata.Package) func() {
 	l := s.view.initialLists
-	if l == nil || l.verify == nil || !sharing.enabled.Load() || !s.CleanInitialModule() || len(s.Overlays()) != 0 {
+	if l == nil || !s.view.handsOverLists() || !sharing.enabled.Load() || !s.CleanInitialModule() || len(s.Overlays()) != 0 {
 		return nil
 	}
 	var module string
