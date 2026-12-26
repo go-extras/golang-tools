@@ -429,6 +429,10 @@ func (state *golistState) createDriverResponse(words ...string) (*DriverResponse
 	return state.listPackages(words, goVersion, canUseSourceFiles(state.cfg, goVersion))
 }
 
+// needsCompiler has the directories in which a query with cgo enabled had to
+// be repeated, because a package needs compiler inputs or has an error.
+var needsCompiler sync.Map
+
 // In Go 1.27, -compiled builds an action graph and reads the build cache
 // even for ordinary Go packages. Only the shared engine requests this
 // shortcut, with an explicit target environment and no source overlays.
@@ -438,11 +442,13 @@ func canUseSourceFiles(cfg *Config, goVersion int) bool {
 		cfg.Mode&(NeedExportFile|NeedSyntax|NeedTypes|NeedTypesInfo) != 0 {
 		return false
 	}
-	var cgo, goenv, flags, experiment string
+	var cgo, goos, goenv, flags, experiment string
 	for _, entry := range cfg.Env {
 		switch key, value, _ := strings.Cut(entry, "="); key {
 		case "CGO_ENABLED":
 			cgo = value
+		case "GOOS":
+			goos = value
 		case "GOENV":
 			goenv = value
 		case "GOFLAGS":
@@ -451,7 +457,18 @@ func canUseSourceFiles(cfg *Config, goVersion int) bool {
 			experiment = value
 		}
 	}
-	if cgo != "0" || goenv != "off" || experiment != "" {
+	if goenv != "off" || experiment != "" {
+		return false
+	}
+	switch cgo {
+	case "0":
+	case "1":
+		// On macOS the packages net and os/user need no cgo, so most modules
+		// have none. If a module does, don't try the shortcut again.
+		if _, tried := needsCompiler.Load(cfg.Dir); tried || goos != "darwin" {
+			return false
+		}
+	default:
 		return false
 	}
 	for _, flag := range append(strings.Fields(flags), cfg.BuildFlags...) {
@@ -498,6 +515,7 @@ func (state *golistState) listPackages(words []string, goVersion int, sourceFile
 		}
 		if sourceFiles {
 			if p.needsCompilerInputs() {
+				needsCompiler.Store(state.cfg.Dir, true)
 				return state.listPackages(words, goVersion, false)
 			}
 			if len(p.CompiledGoFiles) == 0 {
