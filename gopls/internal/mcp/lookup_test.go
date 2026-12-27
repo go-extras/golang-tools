@@ -77,6 +77,76 @@ func TestSimilar(t *testing.T) {
 	}
 }
 
+func TestClosest(t *testing.T) {
+	lib := &metadata.Package{Name: "lib", PkgPath: "example.com/lib"}
+	app := &metadata.Package{Name: "app", PkgPath: "example.com/app"}
+	in := func(pkg *metadata.Package, file string, names ...string) []named {
+		var list []named
+		for _, name := range names {
+			list = append(list, named{pkg: pkg, name: name, loc: protocol.Location{URI: protocol.DocumentURI("file:///m/" + file)}})
+		}
+		return list
+	}
+	for _, test := range []struct {
+		name    string
+		symbol  string
+		home    metadata.PackagePath
+		similar []named
+		closest string
+		only    string // similar name
+	}{
+		{"another case", "lib.SameRow", "", in(lib, "a.go", "sameRow", "T.SameRow", "sameRows"), "lib.sameRow", ""},
+		{"an import path", "example.com/lib.SameRow", "", in(lib, "a.go", "sameRow", "sameRows"), "lib.sameRow", ""},
+		{"a type in another case", "reader.Read", "", in(lib, "a.go", "Reader.read", "Reader.readAll"), "lib.Reader.read", ""},
+		{"without its type", "lib.readRow", "", append(in(lib, "a.go", "Reader.readRow"), in(app, "b.go", "readRow")...), "lib.Reader.readRow", ""},
+		{"of two types", "lib.readRow", "", in(lib, "a.go", "Reader.readRow", "Mem.readRow"), "lib.Reader.readRow lib.Mem.readRow", ""},
+		{"of too many types", "lib.readRow", "", in(lib, "a.go", "A.readRow", "B.readRow", "C.readRow", "D.readRow"), "", ""},
+		{"another package", "lib.Change", "", append(in(app, "b.go", "Change", "Change.Row", "T.Change", "hasChange"), in(app, "b_test.go", "Change")...), "app.Change", ""},
+		{"a method in another package", "lib.T.Row", "", in(app, "b.go", "T.Row", "Row"), "app.T.Row", ""},
+		{"another package in another case", "lib.Change", "", in(app, "b.go", "change", "changed"), "", ""},
+		{"a type is no package", "Rows.Change", "", in(app, "b.go", "Change", "Changes"), "", ""},
+		{"a domain is no type", "Example.com/lib.Change", "", in(app, "b.go", "Change", "Changes"), "app.Change", ""},
+		{"in two packages", "sameRow", "", append(in(lib, "a.go", "SameRow"), in(app, "b.go", "T.samerow")...), "lib.SameRow", ""},
+		{"in the package of the file", "sameRow", "example.com/app", append(in(lib, "a.go", "SameRow"), in(app, "b.go", "T.samerow")...), "app.T.samerow", "app.T.samerow"},
+		{"a part of one name", "addRow", "", append(in(lib, "a.go", "addNewRow"), in(lib, "a_test.go", "TestAddRow")...), "", "lib.addNewRow"},
+		{"a part of a name in the package of the file", "addRow", "example.com/app", append(in(lib, "a.go", "addNewRow"), in(app, "b.go", "addOldRow")...), "", "app.addOldRow"},
+		{"a part of a name in the package of another", "lib.addRow", "example.com/app", append(in(lib, "a.go", "addNewRow"), in(app, "b.go", "addOldRow")...), "", ""},
+		{"only in a test", "addRow", "", in(lib, "a_test.go", "TestAddRow"), "", ""},
+		{"nothing", "addRow", "", nil, "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := &noSymbolError{symbol: test.symbol, home: test.home, similar: test.similar}
+			names := func(found []named) string {
+				var list []string
+				for _, n := range found {
+					list = append(list, string(n.pkg.Name)+"."+n.name)
+				}
+				return strings.Join(list, " ")
+			}
+			if got := names(e.closest()); got != test.closest {
+				t.Errorf("closest: got %q, want %q", got, test.closest)
+			}
+			if got := names(e.onlySimilar()); test.closest == "" && got != test.only {
+				t.Errorf("the only similar name: got %q, want %q", got, test.only)
+			}
+		})
+	}
+}
+
+func TestInstead(t *testing.T) {
+	const start = "There is no symbol lib.row in the workspace or in a package that it imports. The closest "
+	row := named{pkg: &metadata.Package{Name: "lib"}, name: "T.Row"}
+	e := &noSymbolError{symbol: "lib.row"}
+	for want, found := range map[string][]named{
+		start + "match is lib.T.Row:\n":               {row},
+		start + "matches are lib.T.Row, lib.T.Row:\n": {row, row},
+	} {
+		if got := e.instead(found); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
 func TestNameWords(t *testing.T) {
 	for name, want := range map[string]string{
 		"":                "",
