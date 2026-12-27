@@ -25,12 +25,21 @@ go 1.23
 //@mcptool("go_symbol_source", `{"symbols":["two"]}`, output=group)
 //@mcptool("go_symbol_source", `{"symbols":["Same"]}`, output=same)
 //@mcptool("go_symbol_source", `{"symbols":["Many"]}`, output=many)
+//@mcptool("go_symbol_source", `{"file":"$WORKDIR/b/b.go","symbols":["Many"]}`, output=manyInFile)
+//@mcptool("go_symbol_source", `{"symbols":["Lots"]}`, output=lots)
 //@mcptool("go_symbol_source", `{"symbols":["nowhere", "ext.Far"]}`, output=far)
-//@mcptool("go_symbol_source", `{"symbols":["nowhere", "Many"]}`, output=nothing)
+//@mcptool("go_symbol_source", `{"symbols":["nowhere", "Lots"]}`, output=nothing)
 //@mcptool("go_symbol_source", `{"file":"$WORKDIR/c/c.go","symbols":["Same", "near.Far"]}`, output=file)
 //@mcptool("go_symbol_source", `{"symbols":[]}`, output=empty)
 //@mcptool("go_symbol_source", `{"symbols":["clos"]}`, output=similar)
-//@mcptool("go_symbol_source", `{"file":"$WORKDIR/c/c.go","symbols":["Man"]}`, output=similarInFile)
+//@mcptool("go_symbol_source", `{"file":"$WORKDIR/b/b.go","symbols":["Man"]}`, output=similarInFile)
+
+// A name that is almost right has an answer, too.
+//@mcptool("go_symbol_source", `{"symbols":["a.new"]}`, output=anotherCase)
+//@mcptool("go_symbol_source", `{"symbols":["a.String"]}`, output=withoutType)
+//@mcptool("go_symbol_source", `{"symbols":["c.Closer"]}`, output=anotherPackage)
+//@mcptool("go_symbol_source", `{"symbols":["Strin"]}`, output=onlySimilar)
+//@mcptool("go_symbol_source", `{"file":"$WORKDIR/c/c.go","symbols":["Man"]}`, output=onlySimilarInFile)
 
 -- a/a.go --
 package a
@@ -84,6 +93,23 @@ import near "example.org/ext"
 func Same() { near.Far() }
 
 type C struct{ Many int }
+
+-- d/d.go --
+package d
+
+type (
+	t1 struct{ Lots int }
+	t2 struct{ Lots int }
+	t3 struct{ Lots int }
+	t4 struct{ Lots int }
+	t5 struct{ Lots int }
+	t6 struct{ Lots int }
+	t7 struct{ Lots int }
+	t8 struct{ Lots int }
+	t9 struct{ Lots int }
+	t10 struct{ Lots int }
+	t11 struct{ Lots int }
+)
 
 -- ext/go.mod --
 module example.org/ext
@@ -186,11 +212,54 @@ func Same() { near.Far() }
 ```
 
 -- @many --
-Many is ambiguous. Qualify it with the package path and the type, or set file:
-- a.T.Many a/more.go:3
-- b.A.Many b/b.go:10
-- b.B.Many b/b.go:12
-- c.C.Many c/c.go:7
+Paths are relative to $WORKDIR
+
+a/more.go:3
+```go
+func (T) Many() {}
+```
+
+b/b.go:10
+```go
+type A struct{ Many int }
+```
+
+b/b.go:12
+```go
+type B struct{ Many int }
+```
+
+c/c.go:7
+```go
+type C struct{ Many int }
+```
+
+-- @manyInFile --
+Paths are relative to $WORKDIR
+
+b/b.go:10
+```go
+type A struct{ Many int }
+```
+
+b/b.go:12
+```go
+type B struct{ Many int }
+```
+
+-- @lots --
+Lots is ambiguous. Qualify it with the package path and the type, or set file:
+- d.t1.Lots d/d.go:4
+- d.t2.Lots d/d.go:5
+- d.t3.Lots d/d.go:6
+- d.t4.Lots d/d.go:7
+- d.t5.Lots d/d.go:8
+- d.t6.Lots d/d.go:9
+- d.t7.Lots d/d.go:10
+- d.t8.Lots d/d.go:11
+- d.t9.Lots d/d.go:12
+- d.t10.Lots d/d.go:13
+- d.t11.Lots d/d.go:14
 -- @far --
 Paths are relative to $WORKDIR
 
@@ -202,11 +271,18 @@ func Far() {}
 Not shown: no symbol nowhere in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
 -- @nothing --
 no symbol nowhere in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
-Many is ambiguous. Qualify it with the package path and the type, or set file:
-- a.T.Many a/more.go:3
-- b.A.Many b/b.go:10
-- b.B.Many b/b.go:12
-- c.C.Many c/c.go:7
+Lots is ambiguous. Qualify it with the package path and the type, or set file:
+- d.t1.Lots d/d.go:4
+- d.t2.Lots d/d.go:5
+- d.t3.Lots d/d.go:6
+- d.t4.Lots d/d.go:7
+- d.t5.Lots d/d.go:8
+- d.t6.Lots d/d.go:9
+- d.t7.Lots d/d.go:10
+- d.t8.Lots d/d.go:11
+- d.t9.Lots d/d.go:12
+- d.t10.Lots d/d.go:13
+- d.t11.Lots d/d.go:14
 -- @file --
 Paths are relative to $WORKDIR
 
@@ -233,3 +309,57 @@ failed to resolve name "Man". Similar names:
 - b.B.Many b/b.go:12
 - c.C.Many c/c.go:7
 - a.T.Many a/more.go:3
+-- @anotherCase --
+Paths are relative to $WORKDIR
+
+There is no symbol a.new in the workspace or in a package that it imports. The closest match is a.New:
+
+a/a.go:3-5
+```go
+// New returns a T.
+// It never fails.
+func New() *T { return &T{} }
+```
+
+-- @withoutType --
+Paths are relative to $WORKDIR
+
+There is no symbol a.String in the workspace or in a package that it imports. The closest match is a.T.String:
+
+a/more.go:5
+```go
+func (t T) String() string { return t.name }
+```
+
+-- @anotherPackage --
+Paths are relative to $WORKDIR
+
+There is no symbol c.Closer in the workspace or in a package that it imports. The closest match is a.Closer:
+
+a/a.go:13-15
+```go
+	Closer interface {
+		Close() error
+	}
+```
+
+-- @onlySimilar --
+Paths are relative to $WORKDIR
+
+There is no symbol Strin in the workspace or in a package that it imports. The closest match is a.T.String:
+
+a/more.go:5
+```go
+func (t T) String() string { return t.name }
+```
+
+-- @onlySimilarInFile --
+Paths are relative to $WORKDIR
+
+There is no symbol Man in the workspace or in a package that it imports. The closest match is c.C.Many:
+
+c/c.go:7
+```go
+type C struct{ Many int }
+```
+
