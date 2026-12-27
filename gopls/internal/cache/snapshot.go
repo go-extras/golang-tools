@@ -613,16 +613,27 @@ const (
 // If these diagnostics cannot be loaded from cache, the requested packages
 // may be type-checked.
 func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (map[protocol.DocumentURI][]*Diagnostic, error) {
+	perFile, _, err := s.DiagnoseGroups(ctx, ids)
+	return perFile, err
+}
+
+// DiagnoseGroups is PackageDiagnostics for one group of packages after the
+// other. If it returns an error, for example at a deadline, it also returns the
+// diagnostics and the number of the packages that it has finished.
+func (s *Snapshot) DiagnoseGroups(ctx context.Context, groups ...[]PackageID) (perFile map[protocol.DocumentURI][]*Diagnostic, finished int, err error) {
 	ctx, done := event.Start(ctx, "cache.snapshot.PackageDiagnostics")
 	defer done()
 
 	var mu sync.Mutex
-	perFile := make(map[protocol.DocumentURI][]*Diagnostic)
-	collect := func(diags []*Diagnostic) {
+	perFile = make(map[protocol.DocumentURI][]*Diagnostic)
+	collect := func(lists ...[]*Diagnostic) {
 		mu.Lock()
 		defer mu.Unlock()
-		for _, diag := range diags {
-			perFile[diag.URI] = append(perFile[diag.URI], diag)
+		finished++
+		for _, diags := range lists {
+			for _, diag := range diags {
+				perFile[diag.URI] = append(perFile[diag.URI], diag)
+			}
 		}
 	}
 	pre := func(_ int, ph *packageHandle) bool {
@@ -635,17 +646,25 @@ func (s *Snapshot) PackageDiagnostics(ctx context.Context, ids ...PackageID) (ma
 			}
 		}
 		if diags, ok := filecache.GetOrFatal(diagnosticsKind, ph.key, decodeDiagnostics); ok {
-			collect(ph.loadDiagnostics)
-			collect(diags)
+			collect(ph.loadDiagnostics, diags)
 			return false
 		}
 		return true
 	}
 	post := func(_ int, pkg *Package) {
-		collect(pkg.loadDiagnostics)
-		collect(pkg.pkg.diagnostics)
+		collect(pkg.loadDiagnostics, pkg.pkg.diagnostics)
 	}
-	return perFile, s.forEachPackage(ctx, ids, pre, post)
+	if len(groups) > 1 {
+		// The groups share the packages that they import.
+		_, release := s.acquireTypeChecking()
+		defer release()
+	}
+	for _, ids := range groups {
+		if err := s.forEachPackage(ctx, ids, pre, post); err != nil {
+			return perFile, finished, err
+		}
+	}
+	return perFile, finished, nil
 }
 
 // indexCacheKey selects a shared key only for indexes whose positions use
