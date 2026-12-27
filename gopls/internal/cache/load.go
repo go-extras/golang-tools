@@ -327,7 +327,7 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	// TODO(rfindley, golang/go#57558): determine the set of directories based on
 	// loaded packages, so that reading files here is not necessary for
 	// correctness.
-	s.preloadFiles(ctx, files, warmSymbols)
+	s.preloadFiles(ctx, files, startTime, warmSymbols)
 
 	if len(moduleErrs) > 0 {
 		return &moduleErrorMap{moduleErrs}

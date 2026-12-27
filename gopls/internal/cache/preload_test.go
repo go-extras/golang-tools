@@ -7,9 +7,11 @@ package cache
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
@@ -42,8 +44,8 @@ func TestPreloadFiles(t *testing.T) {
 	s.files.set(uris[0], first)
 	open := &overlay{uri: uris[1], version: 1}
 	s.view.fs.overlays[open.uri] = open
-	s.preloadFiles(t.Context(), nil, false)
-	s.preloadFiles(t.Context(), uris, false)
+	s.preloadFiles(t.Context(), nil, time.Time{}, false)
+	s.preloadFiles(t.Context(), uris, time.Time{}, false)
 	if calls := src.calls.Load(); calls != int64(len(uris)-1) || src.active.Load() != 0 {
 		t.Fatalf("read %d files, want %d with none in flight", calls, len(uris)-1)
 	}
@@ -52,5 +54,39 @@ func TestPreloadFiles(t *testing.T) {
 		if !ok || fh.URI() != uri || i == 0 && fh != first || i == 1 && fh != open {
 			t.Fatalf("wrong handle for %v", uri)
 		}
+	}
+}
+
+// timedSource has files that were written at the time in their name, in
+// milliseconds. A file before the time zero does not exist.
+type timedSource struct{ zero time.Time }
+
+func (src timedSource) ReadFile(_ context.Context, uri protocol.DocumentURI) (file.Handle, error) {
+	var at int
+	if _, err := fmt.Sscanf(uri.Base(), "at%d.go", &at); err != nil {
+		return &diskFile{uri: uri, err: err}, nil
+	}
+	return &diskFile{uri: uri, modTime: src.zero.Add(time.Duration(at) * time.Millisecond)}, nil
+}
+
+func TestLateFiles(t *testing.T) {
+	root, listed := t.TempDir(), time.Now()
+	s := &Snapshot{view: &View{fs: newOverlayFS(timedSource{listed})}, files: newFileMap()}
+	defer s.files.destroy()
+	var uris []protocol.DocumentURI
+	want := make(map[protocol.DocumentURI]bool)
+	for name, late := range map[string]bool{"at-60000.go": false, "at-20.go": false, "at-5.go": true, "at0.go": true, "at300.go": true, "removed.go": true, "at400.go": false} {
+		uri := protocol.URIFromPath(filepath.Join(root, name))
+		uris = append(uris, uri)
+		if late {
+			want[uri] = true
+		}
+		if name == "at400.go" { // A report about it has come earlier.
+			s.files.set(uri, &diskFile{uri: uri})
+		}
+	}
+	s.preloadFiles(t.Context(), uris, listed, false)
+	if !maps.Equal(s.lateFiles, want) {
+		t.Errorf("got %v, want %v", s.lateFiles, want)
 	}
 }

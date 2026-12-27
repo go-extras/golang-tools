@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"weak"
 
 	"golang.org/x/tools/go/types/objectpath"
@@ -181,6 +182,11 @@ type Snapshot struct {
 	// A file leaves this set when it changes in a way that affects metadata, or
 	// when the workspace is reinitialized: both can make the file loadable.
 	unloadableFiles *persistent.Set[protocol.DocumentURI]
+
+	// lateFiles were written or removed after the go command had begun to list
+	// their packages, and before the snapshot has read them. The next report of
+	// a change seems to change nothing then, but the list can be out of date.
+	lateFiles map[protocol.DocumentURI]bool
 
 	// parseModPromises keeps track of any parseModPromises for the snapshot.
 	// The promises need not refer to only the view's go.mod file.
@@ -1236,9 +1242,13 @@ func (s lockedSnapshot) ReadFile(ctx context.Context, uri protocol.DocumentURI) 
 	return fh, nil
 }
 
+// The time of a file can come from a clock that advances in steps.
+const fileClockStep = 10 * time.Millisecond
+
 // preloadFiles delegates to the view FileSource to read the requested uris in
-// parallel, without holding the snapshot lock.
-func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI, warmSymbols bool) {
+// parallel, without holding the snapshot lock. The go command began to list
+// them at the given time.
+func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI, listed time.Time, warmSymbols bool) {
 	files := make([]file.Handle, len(uris))
 	// Most reads during a second attach are memoized. Keep the same
 	// I/O bound without starting a goroutine per workspace file.
@@ -1281,6 +1291,12 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 		uri := uris[i]
 		if _, ok := s.files.get(uri); !ok {
 			s.files.set(uri, fh)
+			if disk, ok := fh.(*diskFile); ok && (!fileExists(fh) || disk.modTime.After(listed.Add(-fileClockStep))) {
+				if s.lateFiles == nil {
+					s.lateFiles = make(map[protocol.DocumentURI]bool)
+				}
+				s.lateFiles[uri] = true
+			}
 		}
 	}
 }
@@ -1723,6 +1739,14 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		moduleUpgrades:    cloneWith(s.moduleUpgrades, changed.ModuleUpgrades),
 		vulns:             cloneWith(s.vulns, changed.Vulns),
 	}
+	for uri := range s.lateFiles {
+		if _, ok := changedFiles[uri]; !ok {
+			if result.lateFiles == nil {
+				result.lateFiles = make(map[protocol.DocumentURI]bool)
+			}
+			result.lateFiles[uri] = true
+		}
+	}
 
 	// Compute the new set of packages for which we want compiler
 	// optimization details, after applying changed.CompilerOptDetails.
@@ -1877,7 +1901,7 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		// but what the Go command sees.
 		var invalidateMetadata, pkgFileChanged, importDeleted bool
 		if strings.HasSuffix(uri.Path(), ".go") {
-			if listOutdated[uri] {
+			if listOutdated[uri] || s.lateFiles[uri] {
 				invalidateMetadata, pkgFileChanged, importDeleted = true, true, true // as for a new header
 			} else {
 				invalidateMetadata, pkgFileChanged, importDeleted = metadataChanges(ctx, s, oldFH, newFH)
