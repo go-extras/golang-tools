@@ -73,7 +73,7 @@ func (h *handler) workspaceDiagnosticsHandler(ctx context.Context, req *mcp.Call
 		// Get more specific diagnostics for the file in question.
 		fileDiagnostics, fileFixes, err := h.diagnoseFile(inTime, snapshot, uri)
 		if err != nil && late() {
-			incomplete = "INCOMPLETE: all packages are compiled, but there was no time to look for other findings in the files. Repeat the call for them."
+			incomplete = "INCOMPLETE: the compiler errors are complete, but there was no time for the other checks of the files. Repeat the call for them."
 			break
 		}
 		if err != nil {
