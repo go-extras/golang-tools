@@ -77,6 +77,7 @@ type sourceText struct {
 	root   string
 	shown  map[protocol.Location]bool // the ranges of declarations
 	listed map[protocol.Location]bool // those of types whose methods are listed too
+	full   bool                       // a declaration was left out
 }
 
 func (h *handler) writeSource(ctx context.Context, out *sourceText, path, symbol string) error {
@@ -129,7 +130,7 @@ func areSmall(ctx context.Context, snapshot *cache.Snapshot, found []named) (boo
 			return false, err
 		}
 	}
-	return together.text.Len() <= sourceMaxTogether, nil
+	return !together.full && together.text.Len() <= sourceMaxTogether, nil
 }
 
 // write adds the declaration around a name.
@@ -188,6 +189,7 @@ func (out *sourceText) write(ctx context.Context, snapshot *cache.Snapshot, loc 
 	}
 	code := bytes.Join(lines, nil)
 	if out.text.Len()+len(code) > sourceMaxBytes {
+		out.full = true
 		fmt.Fprintf(&out.text, "%s\nLeft out, because the answer is long. Ask for it in another call.\n\n", place)
 		return nil
 	}
