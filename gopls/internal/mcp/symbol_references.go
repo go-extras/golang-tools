@@ -250,10 +250,12 @@ func (h *handler) findSymbols(ctx context.Context, path, symbol string, guess fu
 		if viewErr == nil {
 			return take(meaning{found: found, others: others})
 		}
-		err = viewErr
 		missing, ok := errors.AsType[*noSymbolError](viewErr)
 		if !ok {
-			return nil, nil, meaning{}, err
+			return nil, nil, meaning{}, viewErr
+		}
+		if first, ok := errors.AsType[*noSymbolError](err); !ok || len(first.similar) == 0 {
+			err = viewErr // Another view can have no similar names.
 		}
 		if found := guess(missing); guessed == nil && len(found) > 0 {
 			guessed = func() (*cache.Snapshot, func(), meaning, error) {
