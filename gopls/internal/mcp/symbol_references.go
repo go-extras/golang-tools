@@ -17,6 +17,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/golang"
@@ -97,12 +98,19 @@ func (list *referenceList) result() *mcp.CallToolResult {
 // listReferences adds the references of one symbol after a label. If a few
 // declarations have the name, it adds the references of each one.
 func (h *handler) listReferences(ctx context.Context, list *referenceList, path, symbol, label string) error {
-	snapshot, release, found, others, err := h.findSymbols(ctx, path, symbol)
+	snapshot, release, meant, err := h.findSymbols(ctx, path, symbol, func(e *noSymbolError) []named {
+		if found := e.closest(); len(found) == 1 {
+			return found
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
 	defer release()
 
+	found, others := meant.found, meant.others
+	label += meant.instead
 	root := snapshot.Folder().Path()
 	if len(found) > referencesMaxSame {
 		return ambiguousError(root, symbol, found)
@@ -172,53 +180,91 @@ func throughInterfaces(ctx context.Context, snapshot *cache.Snapshot, loc protoc
 	return ""
 }
 
-// findSymbols returns the declarations that a symbol can mean, at least one,
-// and the snapshot that has them. The path of a file can be empty. The symbol
-// can also belong to a package that the file does not import.
-func (h *handler) findSymbols(ctx context.Context, path, symbol string) (_ *cache.Snapshot, release func(), found, others []named, err error) {
+// A meaning has the declarations that a symbol can mean, at least one.
+type meaning struct {
+	found   []named
+	others  []named // fields and methods with the same name
+	instead string  // says that found has other names, because none has this one
+}
+
+// findSymbols returns the declarations that a symbol can mean and the snapshot
+// that has them. The path of a file can be empty. The symbol can also belong to
+// a package that the file does not import. For a symbol that does not exist,
+// guess selects declarations with a similar name.
+func (h *handler) findSymbols(ctx context.Context, path, symbol string, guess func(*noSymbolError) []named) (_ *cache.Snapshot, release func(), _ meaning, err error) {
 	symbol = plainReceiver(strings.TrimSpace(symbol))
 	if path != "" {
 		fh, snapshot, release, err := h.fileOf(ctx, path)
 		if err != nil {
-			return nil, nil, nil, nil, err
+			return nil, nil, meaning{}, err
 		}
 		if snapshot.FileKind(fh) != file.Go {
 			release()
-			return nil, nil, nil, nil, fmt.Errorf("can't look up symbols in non-Go files")
+			return nil, nil, meaning{}, fmt.Errorf("can't look up symbols in non-Go files")
 		}
 		loc, err := symbolInFile(ctx, snapshot, fh.URI(), symbol)
 		if err == nil {
-			return snapshot, release, []named{{name: symbol, loc: loc}}, nil, nil
+			return snapshot, release, meaning{found: []named{{name: symbol, loc: loc}}}, nil
+		}
+		var home metadata.PackagePath
+		if mp, mpErr := snapshot.NarrowestMetadataForFile(ctx, fh.URI()); mpErr == nil {
+			home = mp.PkgPath
+		}
+		found, others, byName := symbolsByName(ctx, snapshot, symbol)
+		if len(found) > 1 {
+			found = slices.DeleteFunc(found, func(n named) bool { return n.pkg.PkgPath != home })
+		}
+		if len(found) > 0 {
+			return snapshot, release, meaning{found: found, others: others}, nil
 		}
 		// The first error says more about the file.
-		found, others, byName := symbolsByName(ctx, snapshot, symbol)
-		if byName != nil || len(found) > 1 {
-			release()
-			if missing, ok := errors.AsType[*noSymbolError](byName); ok && len(missing.similar) > 0 {
-				err = fmt.Errorf("%w. %s", err, missing.similarNames())
+		if missing, ok := errors.AsType[*noSymbolError](byName); ok && len(missing.similar) > 0 {
+			missing.home = home
+			if found := guess(missing); len(found) > 0 {
+				return snapshot, release, meaning{found: found, instead: missing.instead(found)}, nil
 			}
-			return nil, nil, nil, nil, err
+			err = fmt.Errorf("%w. %s", err, missing.similarNames())
 		}
-		return snapshot, release, found, others, nil
+		release()
+		return nil, nil, meaning{}, err
 	}
 
 	err = fmt.Errorf("no active builds")
+	var guessed func() (*cache.Snapshot, func(), meaning, error) // of the first view with a similar name
 	for _, view := range h.session.Views() {
 		snapshot, release, viewErr := view.Snapshot()
 		if viewErr != nil {
 			continue // snapshot is shutting down
 		}
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+		take := func(m meaning) (*cache.Snapshot, func(), meaning, error) {
+			taken := release
+			release = nil
+			return snapshot, taken, m, nil
+		}
 		found, others, viewErr := symbolsByName(ctx, snapshot, symbol)
 		if viewErr == nil {
-			return snapshot, release, found, others, nil
+			return take(meaning{found: found, others: others})
 		}
-		release()
 		err = viewErr
-		if _, missing := errors.AsType[*noSymbolError](viewErr); !missing {
-			break
+		missing, ok := errors.AsType[*noSymbolError](viewErr)
+		if !ok {
+			return nil, nil, meaning{}, err
+		}
+		if found := guess(missing); guessed == nil && len(found) > 0 {
+			guessed = func() (*cache.Snapshot, func(), meaning, error) {
+				return take(meaning{found: found, instead: missing.instead(found)})
+			}
 		}
 	}
-	return nil, nil, nil, nil, err
+	if guessed != nil {
+		return guessed()
+	}
+	return nil, nil, meaning{}, err
 }
 
 // symbolLocation returns the protocol.Location of the given symbol within the file uri, or an error if it cannot be located.

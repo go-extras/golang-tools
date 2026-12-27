@@ -27,6 +27,7 @@ import (
 const (
 	lookupMaxShown   = 40 // declarations in a message
 	lookupMaxSimilar = 5  // names in the answer for one that does not exist
+	lookupMaxClosest = 3  // declarations shown for a name that does not exist
 	lookupMinSimilar = 3  // bytes of a name, because a shorter one is a part of too many
 )
 
@@ -316,9 +317,18 @@ func symbolsByName(ctx context.Context, snapshot *cache.Snapshot, symbol string)
 		}
 	}
 	if len(found) == 0 {
-		return nil, nil, &noSymbolError{symbol, snapshot.Folder().Path(), index.similar(symbol)}
+		return nil, nil, &noSymbolError{symbol: symbol, root: snapshot.Folder().Path(), similar: index.similar(symbol)}
 	}
 	return found, nil, nil
+}
+
+// only returns the declarations that match, or all of them if none does.
+func only(found []named, match func(named) bool) []named {
+	matching := slices.DeleteFunc(slices.Clone(found), func(n named) bool { return !match(n) })
+	if len(matching) == 0 {
+		return found
+	}
+	return matching
 }
 
 // similar returns the declarations whose name contains the last element of the
@@ -408,7 +418,8 @@ func ambiguousError(root, symbol string, found []named) error {
 type noSymbolError struct {
 	symbol  string
 	root    string
-	similar []named // the closest first
+	similar []named              // the closest first
+	home    metadata.PackagePath // of the file in the call, if it has one
 }
 
 func (e *noSymbolError) Error() string {
@@ -429,6 +440,71 @@ func (e *noSymbolError) similarNames() string {
 		text += fmt.Sprintf("\n- %d more, which go_search finds", more)
 	}
 	return text
+}
+
+// closest returns the few declarations that the symbol probably means. They
+// have its name in another case, or it lacks their type. If there are none,
+// they have exactly this name in other packages.
+func (e *noSymbolError) closest() []named {
+	var folded, elsewhere []named
+	start := strings.LastIndexByte(e.symbol, '/') + 1
+	qualifier, own, qualified := strings.Cut(e.symbol[start:], ".")
+	for _, n := range e.similar {
+		switch {
+		case n.folds(e.symbol):
+			folded = append(folded, n)
+		case qualified && n.name == own && (start > 0 || !token.IsExported(qualifier)) && !isTestFile(n.loc.URI):
+			elsewhere = append(elsewhere, n) // The qualifier is a package, not a type.
+		}
+	}
+	for _, found := range [][]named{folded, elsewhere} {
+		found = only(found, e.atHome)
+		found = only(found, func(n named) bool { return !strings.Contains(n.name, ".") })
+		if len(found) > lookupMaxClosest {
+			return nil
+		}
+		if len(found) > 0 {
+			return found
+		}
+	}
+	return nil
+}
+
+// onlySimilar returns the similar name if there is only one outside of tests.
+func (e *noSymbolError) onlySimilar() []named {
+	found := slices.DeleteFunc(slices.Clone(e.similar), func(n named) bool { return isTestFile(n.loc.URI) })
+	if !strings.Contains(e.symbol, ".") {
+		found = only(found, e.atHome)
+	}
+	if len(found) != 1 {
+		return nil
+	}
+	return found
+}
+
+func (e *noSymbolError) atHome(n named) bool { return n.pkg.PkgPath == e.home }
+
+// instead introduces the declarations that an answer has in place of the
+// symbol.
+func (e *noSymbolError) instead(found []named) string {
+	names := make([]string, len(found))
+	for i, n := range found {
+		names[i] = string(n.pkg.Name) + "." + n.name
+	}
+	matches := "match is "
+	if len(names) > 1 {
+		matches = "matches are "
+	}
+	return fmt.Sprintf("There is no symbol %s in the workspace or in a package that it imports. The closest %s%s:\n", e.symbol, matches, strings.Join(names, ", "))
+}
+
+// folds reports whether a symbol is the name in another case. The symbol can
+// lack the type of a field or method.
+func (n named) folds(symbol string) bool {
+	if own, ok := cutPackage(n.pkg, symbol); ok {
+		symbol = own
+	}
+	return strings.EqualFold(symbol, n.name) || !strings.Contains(symbol, ".") && strings.EqualFold(symbol, n.name[strings.LastIndexByte(n.name, '.')+1:])
 }
 
 func listNamed(root string, found []named) string {

@@ -40,6 +40,12 @@ replace example.org/ext v0.0.0 => ./ext
 //@mcptool("go_symbol_references", `{"symbol":"Many"}`, output=many)
 //@mcptool("go_symbol_references", `{"symbol":"a.Missing"}`, output=missing)
 
+// A name that is almost right has the references of the only close match.
+//@mcptool("go_symbol_references", `{"symbol":"a.foo"}`, output=anotherCase, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"b.Mixed"}`, output=anotherPackage, brief=true)
+//@mcptool("go_symbol_references", `{"symbol":"a.Same"}`, output=inTwoPackages)
+//@mcptool("go_symbol_references", `{"symbol":"a.foo|a.Same"}`, output=severalClosest, brief=true)
+
 // A file that does not know the symbol does not matter. One that does goes first.
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"T.Bar"}`, output=aBarBrief, brief=true)
 //@mcptool("go_symbol_references", `{"file":"$WORKDIR/b/b.go","symbol":"c.Same"}`, output=cSame, brief=true)
@@ -249,6 +255,34 @@ b/b.go
 	9 declaration: func Same() {}
 -- @missing --
 no symbol a.Missing in the workspace or in a package that it imports. Write it as package.Name, package.Type.Method or package.Type.Field. go_search finds similar names
+-- @anotherCase --
+There is no symbol a.foo in the workspace or in a package that it imports. The closest match is a.Foo:
+References: 3 in 2 files, with the declaration. Paths are relative to $WORKDIR
+a/a.go
+	3 declaration: func Foo() {}
+	6 in callFoo: Foo()
+b/b.go
+	6 in callFoo: a.Foo()
+-- @anotherPackage --
+There is no symbol b.Mixed in the workspace or in a package that it imports. The closest match is c.Mixed:
+References: 1 in 1 files, with the declaration. Paths are relative to $WORKDIR
+c/c.go
+	20 declaration: func Mixed() {}
+-- @inTwoPackages --
+no symbol a.Same in the workspace or in a package that it imports. Similar names:
+- b.Same b/b.go:9
+- c.Same c/c.go:18
+-- @severalClosest --
+a.foo: There is no symbol a.foo in the workspace or in a package that it imports. The closest match is a.Foo:
+References: 3 in 2 files, with the declaration. Paths are relative to $WORKDIR
+a/a.go
+	3 declaration: func Foo() {}
+	6 in callFoo: Foo()
+b/b.go
+	6 in callFoo: a.Foo()
+a.Same: no symbol a.Same in the workspace or in a package that it imports. Similar names:
+- b.Same b/b.go:9
+- c.Same c/c.go:18
 -- @nowhere --
 failed to resolve name "nowhere"
 -- @several --

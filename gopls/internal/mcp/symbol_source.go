@@ -26,12 +26,14 @@ import (
 )
 
 const (
-	sourceMaxSymbols = 20
-	sourceMaxSame    = 3        // declarations of one name that are shown
-	sourceMaxLines   = 400      // of one declaration
-	sourceMaxGroup   = 60       // lines of a const or var group that is shown as a whole
-	sourceMaxBytes   = 60 << 10 // of an answer
-	sourceMaxMethods = 100
+	sourceMaxSymbols  = 20
+	sourceMaxSame     = 3        // declarations of one name that are shown
+	sourceMaxSmall    = 10       // of them, if they are small
+	sourceMaxTogether = 8 << 10  // bytes of small declarations
+	sourceMaxLines    = 400      // of one declaration
+	sourceMaxGroup    = 60       // lines of a const or var group that is shown as a whole
+	sourceMaxBytes    = 60 << 10 // of an answer
+	sourceMaxMethods  = 100
 )
 
 // symbolSourceParams defines the parameters for the "go_symbol_source" tool.
@@ -78,18 +80,31 @@ type sourceText struct {
 }
 
 func (h *handler) writeSource(ctx context.Context, out *sourceText, path, symbol string) error {
-	snapshot, release, found, others, err := h.findSymbols(ctx, path, symbol)
+	snapshot, release, meant, err := h.findSymbols(ctx, path, symbol, func(e *noSymbolError) []named {
+		if found := e.closest(); len(found) > 0 {
+			return found
+		}
+		return e.onlySimilar()
+	})
 	if err != nil {
 		return err
 	}
 	defer release()
+	found, others := meant.found, meant.others
 	root := snapshot.Folder().Path()
 	if len(found) > sourceMaxSame {
-		return ambiguousError(root, symbol, found)
+		if small, err := areSmall(ctx, snapshot, found); err != nil {
+			return err
+		} else if !small {
+			return ambiguousError(root, symbol, found)
+		}
 	}
 	if root != out.root {
 		out.root = root
 		fmt.Fprintf(&out.text, "Paths are relative to %s\n\n", filepath.ToSlash(root))
+	}
+	if meant.instead != "" {
+		out.text.WriteString(meant.instead + "\n")
 	}
 	for _, n := range found {
 		if err := out.write(ctx, snapshot, n.loc); err != nil {
@@ -100,6 +115,21 @@ func (h *handler) writeSource(ctx context.Context, out *sourceText, path, symbol
 		fmt.Fprintf(&out.text, "Other symbols have the name %s:%s\n\n", symbol, listNamed(root, others))
 	}
 	return nil
+}
+
+// areSmall reports whether declarations with the same name fit into a short
+// part of an answer.
+func areSmall(ctx context.Context, snapshot *cache.Snapshot, found []named) (bool, error) {
+	if len(found) > sourceMaxSmall {
+		return false, nil
+	}
+	together := sourceText{shown: make(map[protocol.Location]bool), listed: make(map[protocol.Location]bool)}
+	for _, n := range found {
+		if err := together.write(ctx, snapshot, n.loc); err != nil {
+			return false, err
+		}
+	}
+	return together.text.Len() <= sourceMaxTogether, nil
 }
 
 // write adds the declaration around a name.
