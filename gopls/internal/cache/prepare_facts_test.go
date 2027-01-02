@@ -201,7 +201,11 @@ func TestPrepareDependencyFacts(t *testing.T) {
 	base := PackageID(module + "/base")
 	diagnose := func(s *Snapshot, want bool) {
 		t.Helper()
-		ds, err := s.Analyze(ctx, map[PackageID]*metadata.Package{base: s.Metadata(base)}, nil)
+		mp := s.Metadata(base)
+		if mp == nil {
+			t.Fatalf("no metadata for %s after loading the workspace", base)
+		}
+		ds, err := s.Analyze(ctx, map[PackageID]*metadata.Package{base: mp}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +235,14 @@ func TestPrepareDependencyFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	noTask(edited, ws)
+	// This file was created just before the load, so its first change
+	// notification may invalidate the package list. Use the edited
+	// snapshot's workspace, as a diagnostic request does.
+	editedWS, err := edited.WorkspaceMetadata(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noTask(edited, editedWS)
 	diagnose(edited, false)
 	diagnose(first, true)
 }
