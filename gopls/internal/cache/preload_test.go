@@ -58,7 +58,7 @@ func TestPreloadFiles(t *testing.T) {
 }
 
 // timedSource has files that were written at the time in their name, in
-// milliseconds. A file before the time zero does not exist.
+// milliseconds relative to zero. A name without a timestamp is missing.
 type timedSource struct{ zero time.Time }
 
 func (src timedSource) ReadFile(_ context.Context, uri protocol.DocumentURI) (file.Handle, error) {
@@ -75,7 +75,18 @@ func TestLateFiles(t *testing.T) {
 	defer s.files.destroy()
 	var uris []protocol.DocumentURI
 	want := make(map[protocol.DocumentURI]bool)
-	for name, late := range map[string]bool{"at-60000.go": false, "at-20.go": false, "at-5.go": true, "at0.go": true, "at300.go": true, "removed.go": true, "at400.go": false} {
+	for name, late := range map[string]bool{
+		"at-60000.go": false,
+		"at-2000.go":  false, // old enough for the file cache
+		"at-1999.go":  true,
+		"at-900.go":   true, // a write during the listing rounded down to the second
+		"at-20.go":    true,
+		"at-5.go":     true,
+		"at0.go":      true,
+		"at300.go":    true,
+		"removed.go":  true,
+		"at400.go":    false, // a change notification already supplied this file
+	} {
 		uri := protocol.URIFromPath(filepath.Join(root, name))
 		uris = append(uris, uri)
 		if late {
