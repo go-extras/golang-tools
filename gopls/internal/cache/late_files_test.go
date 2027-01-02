@@ -20,6 +20,64 @@ import (
 	"golang.org/x/tools/internal/testenv"
 )
 
+// Opening a test file with an extra import must invalidate the test variant
+// without discarding the metadata for the ordinary package.
+func TestLateTestFileOverlay(t *testing.T) {
+	testenv.NeedsTool(t, "go")
+	t.Setenv("GOPACKAGESDRIVER", "off")
+	t.Setenv("GOWORK", "off")
+	ctx := t.Context()
+	dir := writeFiles(t, map[string]string{
+		"go.mod":    "module example.test/p\ngo 1.22\n",
+		"p.go":      "package p\n",
+		"p_test.go": "package p\n",
+	})
+	path := filepath.Join(dir, "p_test.go")
+	// Force the uncertain timestamp even when the initial load takes a while.
+	recent := time.Now().Add(time.Minute)
+	if err := os.Chtimes(path, recent, recent); err != nil {
+		t.Fatal(err)
+	}
+	root, uri := protocol.URIFromPath(dir), protocol.URIFromPath(path)
+	session := NewSession(ctx, New(nil))
+	t.Cleanup(func() { session.Shutdown(ctx) })
+	opts := settings.DefaultOptions()
+	env, err := FetchGoEnv(ctx, root, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, snap, release, err := session.NewView(ctx, &Folder{Dir: root, Name: "workspace", Options: opts, Env: *env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := snap.WorkspaceMetadata(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const pkg = "example.test/p"
+	const variant = "example.test/p [example.test/p.test]"
+	if !snap.lateFiles[uri] || snap.Metadata(pkg) == nil || snap.Metadata(variant) == nil {
+		t.Fatal("expected a recent test file and both variants")
+	}
+	if _, err := session.DidModifyFiles(ctx, []file.Modification{{
+		URI: uri, Action: file.Open, Version: 1, LanguageID: "go",
+		Text: []byte("package p\nimport _ \"fmt\"\n"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	edited, release, err := view.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if edited.Metadata(pkg) == nil {
+		t.Error("opening a test file invalidated the ordinary package")
+	}
+	if edited.Metadata(variant) != nil {
+		t.Error("the test variant kept stale imports")
+	}
+}
+
 // The go command lists the packages, and then the session reads their files. In
 // between, files can change. The session learns about them only after it has
 // read the new state, but it has to list their packages again.
