@@ -1242,9 +1242,6 @@ func (s lockedSnapshot) ReadFile(ctx context.Context, uri protocol.DocumentURI) 
 	return fh, nil
 }
 
-// The time of a file can come from a clock that advances in steps.
-const fileClockStep = 10 * time.Millisecond
-
 // preloadFiles delegates to the view FileSource to read the requested uris in
 // parallel, without holding the snapshot lock. The go command began to list
 // them at the given time.
@@ -1284,6 +1281,7 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	cutoff := listed.Add(-modTimeMargin)
 	for i, fh := range files {
 		if fh == nil {
 			continue // error logged above
@@ -1291,7 +1289,7 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 		uri := uris[i]
 		if _, ok := s.files.get(uri); !ok {
 			s.files.set(uri, fh)
-			if disk, ok := fh.(*diskFile); ok && (!fileExists(fh) || disk.modTime.After(listed.Add(-fileClockStep))) {
+			if disk, ok := fh.(*diskFile); ok && (!fileExists(fh) || disk.modTime.After(cutoff)) {
 				if s.lateFiles == nil {
 					s.lateFiles = make(map[protocol.DocumentURI]bool)
 				}

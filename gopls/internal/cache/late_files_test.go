@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
@@ -43,6 +44,14 @@ func TestFilesThatChangeDuringALoad(t *testing.T) {
 		"c/c.go":         "package c\n",
 	})
 	in := func(name string) string { return filepath.Join(dir, filepath.FromSlash(name)) }
+	// The two files that receive no notification must predate the listing
+	// even on a filesystem that rounds the modification time to a second.
+	old := time.Now().Add(-time.Minute)
+	for _, name := range []string{"a/a.go", "c/c.go"} {
+		if err := os.Chtimes(in(name), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
 	script := fmt.Sprintf("#!/bin/sh\n%q \"$@\"\ncode=$?\ncase \"$*\" in\n*...*)\n\tif [ ! -e %[2]q ]; then\n\t\ttouch %[2]q\n\t\trm %q %q\n\t\tprintf 'package b\\n\\nimport \"example.test/m/a\"\\n\\nvar _ = a.A\\n' > %q\n\tfi\nesac\nexit $code\n",
 		goCommand, filepath.Join(t.TempDir(), "done"), in("a/gone.go"), in("a/gone_test.go"), in("b/b.go"))
 	bin := t.TempDir()
