@@ -68,6 +68,11 @@ func (h *diskFile) Version() int32              { return 0 }
 func (h *diskFile) Content() ([]byte, error)    { return h.content, h.err }
 func (h *diskFile) ModTime() (time.Time, error) { return h.modTime, h.err }
 
+// Some filesystems report modification times to the second. Use the same
+// margin when reusing disk contents and when deciding whether a package
+// listing could predate the first read of a file.
+const modTimeMargin = 2 * time.Second
+
 // ReadFile stats and (maybe) reads the file, updates the cache, and returns it.
 func (fs *memoizedFS) ReadFile(ctx context.Context, uri protocol.DocumentURI) (file.Handle, error) {
 	id, mtime, err := robustio.GetFileID(uri.Path())
@@ -88,7 +93,7 @@ func (fs *memoizedFS) ReadFile(ctx context.Context, uri protocol.DocumentURI) (f
 	// The coarsest mtime precision we've seen in practice is 1s, so consider
 	// mtime to be unreliable if it is less than 2s old. Capture this before
 	// doing anything else.
-	recentlyModified := time.Since(mtime) < 2*time.Second
+	recentlyModified := time.Since(mtime) < modTimeMargin
 
 	fs.mu.Lock()
 	readEpoch := fs.epoch

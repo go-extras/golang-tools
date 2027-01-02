@@ -1466,9 +1466,6 @@ func (s lockedSnapshot) ReadFile(ctx context.Context, uri protocol.DocumentURI) 
 	return fh, nil
 }
 
-// The time of a file can come from a clock that advances in steps.
-const fileClockStep = 10 * time.Millisecond
-
 // preloadFiles delegates to the view FileSource to read the requested uris in
 // parallel, without holding the snapshot lock. The go command began to list
 // them at the given time.
@@ -1508,6 +1505,7 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	cutoff := listed.Add(-modTimeMargin)
 	for i, fh := range files {
 		if fh == nil {
 			continue // error logged above
@@ -1515,7 +1513,7 @@ func (s *Snapshot) preloadFiles(ctx context.Context, uris []protocol.DocumentURI
 		uri := uris[i]
 		if _, ok := s.files.get(uri); !ok {
 			s.files.set(uri, fh)
-			if disk, ok := fh.(*diskFile); ok && (!fileExists(fh) || disk.modTime.After(listed.Add(-fileClockStep))) {
+			if disk, ok := fh.(*diskFile); ok && (!fileExists(fh) || disk.modTime.After(cutoff)) {
 				if s.lateFiles == nil {
 					s.lateFiles = make(map[protocol.DocumentURI]bool)
 				}
@@ -2129,10 +2127,18 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		// but what the Go command sees.
 		var invalidateMetadata, pkgFileChanged, importDeleted bool
 		if strings.HasSuffix(uri.Path(), ".go") {
-			if listOutdated[uri] || s.lateFiles[uri] {
+			late := s.lateFiles[uri]
+			if listOutdated[uri] || late && !newOpen {
 				invalidateMetadata, pkgFileChanged, importDeleted = true, true, true // as for a new header
 			} else {
 				invalidateMetadata, pkgFileChanged, importDeleted = metadataChanges(ctx, s, oldFH, newFH)
+				if late {
+					// Reload the packages containing this overlay. Let the
+					// header comparison decide whether it moved packages.
+					// Opening a recent test file must not invalidate the
+					// ordinary package just because it is in the same directory.
+					invalidateMetadata, importDeleted = true, true
+				}
 			}
 		}
 		if invalidateMetadata {
