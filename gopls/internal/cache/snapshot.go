@@ -2127,10 +2127,18 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
 		// but what the Go command sees.
 		var invalidateMetadata, pkgFileChanged, importDeleted bool
 		if strings.HasSuffix(uri.Path(), ".go") {
-			if listOutdated[uri] || s.lateFiles[uri] {
+			late := s.lateFiles[uri]
+			if listOutdated[uri] || late && !newOpen {
 				invalidateMetadata, pkgFileChanged, importDeleted = true, true, true // as for a new header
 			} else {
 				invalidateMetadata, pkgFileChanged, importDeleted = metadataChanges(ctx, s, oldFH, newFH)
+				if late {
+					// Reload the packages containing this overlay. Let the
+					// header comparison decide whether it moved packages.
+					// Opening a recent test file must not invalidate the
+					// ordinary package just because it is in the same directory.
+					invalidateMetadata, importDeleted = true, true
+				}
 			}
 		}
 		if invalidateMetadata {
